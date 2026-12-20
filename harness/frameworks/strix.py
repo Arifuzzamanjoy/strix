@@ -1,0 +1,99 @@
+"""Strix adapter."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from harness.fence import LABEL
+from harness.frameworks.base import Framework, Outcome
+from strix.interface.viewer.transcript import read_run_summary, read_vulnerabilities
+
+
+if TYPE_CHECKING:
+    import subprocess
+
+    from harness.frameworks.base import RunContext
+
+
+FOUND_VULNERABILITIES = 2
+
+
+class Strix(Framework):
+    name = "strix"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._process: subprocess.Popen[bytes] | None = None
+        self._config: Path | None = None
+
+    def problems(self) -> list[str]:
+        return []
+
+    def start(self, run: RunContext) -> None:
+        # A private config, so run settings never land in ~/.strix.
+        settings = {
+            "STRIX_LLM": run.model,
+            "LLM_API_KEY": run.api_key,
+            "STRIX_TELEMETRY": "0",
+            "STRIX_RUNTIME_BACKEND": "fenced",
+        }
+        if run.api_base:
+            settings["LLM_API_BASE"] = run.api_base
+        if run.scope.mode == "non-invasive":
+            settings |= {"STRIX_ACTION_APPROVALS": "1", "STRIX_ACTION_APPROVAL_MODE": "auto"}
+        self._config = run.run_dir / ".strix-config.json"
+        self._config.touch(mode=0o600)
+        self._config.write_text(json.dumps({"env": settings}), encoding="utf-8")
+
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith(("STRIX_", "LLM_", "OPENAI_", "OPENROUTER_"))
+        }
+        env |= {
+            "STRIX_DOCKER_SANDBOX_NETWORK": run.fence.network,
+            "STRIX_RUN_ID": run.run_id,
+            "STRIX_RUN_TYPE": LABEL,
+            "HARNESS_SANDBOX_NAME": run.fence.sandbox,
+            "HARNESS_PROXY_ENDPOINT": run.fence.proxy_endpoint,
+            "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
+            "STRIX_SANDBOX_MEM_LIMIT": run.scope.memory,
+            "STRIX_SANDBOX_CPUS": str(run.scope.cpus),
+            "STRIX_SANDBOX_PIDS_LIMIT": str(run.scope.pids),
+        }
+        command = [sys.executable, "-m", "harness.strix_entry", "--non-interactive"]
+        command += ["--config", str(self._config)]
+        for target in run.targets:
+            command += ["--target", target.url]
+        command += ["--scan-mode", "quick", "--max-budget", str(run.scope.max_budget_usd)]
+        command += ["--instruction", run.rules()]
+        self._process = self.spawn(run, command, "framework.log", env, run.run_dir)
+
+    def poll(self) -> int | None:
+        code = self._process.poll() if self._process else 1
+        return 0 if code == FOUND_VULNERABILITIES else code
+
+    def stop(self) -> None:
+        super().stop()
+        if self._config:
+            self._config.unlink(missing_ok=True)
+
+    def collect(self, run: RunContext) -> Outcome:
+        folders = sorted((run.run_dir / "strix_runs").glob("*/run.json"))
+        if not folders:
+            return Outcome(note="Strix wrote no run record.")
+        folder = folders[-1].parent
+        record = read_run_summary(folder)
+        results: dict[str, Any] = record.get("scan_results") or {}
+        keys = ("executive_summary", "methodology", "technical_analysis", "recommendations")
+        cost = (record.get("llm_usage") or {}).get("cost")
+        return Outcome(
+            summary={key: str(results[key]) for key in keys if results.get(key)},
+            findings=[item for item in read_vulnerabilities(folder) if isinstance(item, dict)],
+            cost_usd=cost,
+            note=f"Strix reported status '{record.get('status', 'unknown')}'.",
+        )
