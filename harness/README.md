@@ -69,9 +69,50 @@ Each run writes to `pentest_runs/<run>/`:
 | `report.pdf` | Measured facts first, then the model's findings |
 | `result.json` | The same data, in one format for every framework |
 | `requests.jsonl` | Every request sent, blocked or failed |
+| `evidence.jsonl` | Every fact and finding in one record format (below) |
 | `framework.log` | Raw framework output |
 
 Exit codes: `0` finished, `2` refused, `3` cut short or failed.
+
+`check` and `run` also ask OpenRouter how much the key may still spend, and refuse
+when that is less than `max_budget_usd`. A key with a spend limit otherwise fails
+on its first model call, and the run looks like a framework failure.
+
+### Evidence records
+
+Each line of `evidence.jsonl` has the same fields whatever produced it: `source`
+(`gateway`, `passive:<lookup>` or the framework), `kind`, `title`, `command`,
+`raw_output` (cut at 4000 characters), `timestamp`, `framework`, `model`, `run_id`,
+`target`, `endpoint`, `method`, `severity`, `refs` and a stable `id`.
+
+`kind` is `observed` for what the gateway or a lookup service recorded, and
+`interpretation` for what a model concluded. Strix findings keep their CWE, CVSS,
+confidence and PoC in `refs` and `command`.
+
+### Compare runs
+
+```bash
+uv run --no-sync python -m harness compare pentest_runs/RUN_A pentest_runs/RUN_B \
+    --out pentest_runs/comparison [--discovery pentest_runs/discovery-example.com/discovery.json]
+```
+
+This writes `comparison.md`, `.pdf` and `.json`. It has the runs side by side
+(observed), every request the gateway saw per run (observed), and the findings grouped
+across runs (interpretation). Each finding cell notes whether the gateway saw a
+request to that endpoint in that run. A run that was cut short or reached nothing is
+marked partial, and so is the whole comparison.
+
+### Passive discovery
+
+```bash
+uv run --no-sync python -m harness discover example.com
+```
+
+Run it only for a domain the client owns and has named. It asks certificate logs
+(crt.sh), Cloudflare DNS over HTTPS, RDAP and RIPEstat, and nothing else: no packet
+goes to the domain's own hosts. It writes `discovery.json`, `evidence.jsonl` and
+`signoff.md`, a list of hosts for the client to tick before any of them go into
+`scope.json`. Failed lookups are listed, because the asset list is then incomplete.
 
 If a run crashes, `uv run --no-sync python -m harness cleanup` removes what it left
 behind. It only touches containers and networks the runner made.
