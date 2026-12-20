@@ -42,6 +42,19 @@ DOCKER_VERSION="$(docker version -f '{{.Server.Version}}' 2>/dev/null)" \
 [ "${DOCKER_VERSION%%.*}" -ge 28 ] || die "Docker 28 or newer is needed for the network fence, found $DOCKER_VERSION"
 ok "docker $DOCKER_VERSION"
 
+# Rented instances are often containers whose Docker cannot build isolated
+# networks. Try it once, the same way a run does.
+PROBE="setup-fence-probe-$$"
+if docker network create --internal -o com.docker.network.bridge.gateway_mode_ipv4=isolated "$PROBE" >/dev/null 2>&1; then
+  docker network rm "$PROBE" >/dev/null
+  ok "docker can build the network fence"
+else
+  die "this Docker cannot create an isolated internal network. Use a full VM with its own Docker daemon (see harness/README.md, Rented hosts)."
+fi
+
+free_gb="$(df -Pk . | awk 'NR==2 {print int($4 / 1048576)}')"
+if [ "$free_gb" -ge 10 ]; then ok "disk: $free_gb GB free"; else missing "disk: $free_gb GB free, 10 GB needed"; fi
+
 export PATH="$HOME/.local/bin:$PATH"
 if have uv; then
   ok "uv"
