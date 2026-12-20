@@ -98,3 +98,9 @@ schema.graphql
 /.benchmarks/
 /references/
 /strix_runs_main/
+
+# Guarded runner
+/scope.json
+/pentest_runs/
+/.pentest-state/
+/.cairn/

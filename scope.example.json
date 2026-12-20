@@ -1,0 +1,17 @@
+{
+  "engagement": "acme-pilot",
+  "domains": ["app.example.com"],
+  "exclude": ["pay.app.example.com"],
+  "exclude_paths": ["/logout", "/admin"],
+  "valid_until": "2027-01-31",
+  "window": {"start": "09:00", "end": "18:00", "timezone": "Asia/Dhaka"},
+  "max_hours_per_run": 1,
+  "max_hours_total": 8,
+  "max_budget_usd": 1.0,
+  "max_requests": 2000,
+  "requests_per_second": 2,
+  "mode": "non-invasive",
+  "memory": "2g",
+  "cpus": 2,
+  "pids": 512
+}
