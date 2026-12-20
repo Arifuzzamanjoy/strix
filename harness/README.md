@@ -1,0 +1,110 @@
+# Guarded pentest runner
+
+Runs a pen-testing framework (Strix or Cairn) against an approved target, with
+the limits enforced outside the model.
+
+## Set up from a fresh clone
+
+You need Linux or WSL2, Docker 28 or newer, `git`, `curl`, `python3`, and about
+8 GB of free disk.
+
+On WSL2, either install Docker Engine inside the distro or turn on WSL integration
+in Docker Desktop. Clone into the Linux file system (`~`), not `/mnt/c`.
+
+```bash
+git clone https://github.com/Arifuzzamanjoy/strix.git
+cd strix
+bash setup.sh            # asks for the OpenRouter key
+uv run --no-sync python -m harness verify-fence
+```
+
+`setup.sh` keeps existing settings and can be run again. `bash setup.sh --check`
+only reports.
+
+## Run
+
+1. Edit `scope.json`. Put in the agreed hosts, dates, hours and limits.
+2. See what is missing and when a run would stop:
+
+   ```bash
+   uv run --no-sync python -m harness check
+   ```
+
+3. Run:
+
+   ```bash
+   uv run --no-sync python -m harness run --target https://app.example.com
+   ```
+
+   Add `--dry-run` to test the limits only, or `--framework cairn` to swap frameworks.
+
+Each run writes to `pentest_runs/<run>/`:
+
+| File | Content |
+|---|---|
+| `report.pdf` | Measured facts first, then the model's findings |
+| `result.json` | The same data, in one format for every framework |
+| `requests.jsonl` | Every request sent, blocked or failed |
+| `framework.log` | Raw framework output |
+
+Exit codes: `0` finished, `2` refused, `3` cut short or failed.
+
+If a run crashes, `uv run --no-sync python -m harness cleanup` removes what it left
+behind. It only touches containers and networks the runner made.
+
+## What enforces what
+
+| Limit | Where |
+|---|---|
+| Network fence | The sandbox is on an isolated Docker network. Its only neighbour is the gateway container |
+| Scope | Checked against `scope.json` before the start, then per request by the gateway |
+| Non-invasive | The gateway passes only GET, HEAD and OPTIONS without a body. Strix also checks risky commands |
+| Rate and request cap | Gateway |
+| Window and hour caps | The runner kills the framework and its containers. The gateway also shuts itself at the same time |
+| Memory, CPU, processes | Docker limits on the sandbox |
+| Model budget | Strix's own budget, or the gateway for Cairn |
+
+An entry in `domains` covers its subdomains. `exclude` wins over `domains`. Only the
+hosts given with `--target` can be reached during a run. Unknown settings in
+`scope.json` are refused, so a typo cannot drop a limit.
+
+`"mode": "active"` lets all HTTP methods through. Use it only with written approval.
+
+## Limits to know about
+
+- Only HTTP and HTTPS to the target pass. Port scans, WebSockets and other protocols do not.
+- The gateway ends TLS, so findings about the target's certificate or ciphers are not valid.
+- A GET request can still carry an attack string or trigger a change on a badly built
+  site. List sensitive paths in `exclude_paths`.
+- The agent's own text can be wrong. A person must confirm findings.
+
+## Cairn
+
+[Cairn](https://github.com/oritera/Cairn) is a separate project under AGPL-3.0, and
+its author asks for a commercial licence for commercial use. It is not part of this
+repository. `bash setup.sh --with-cairn` fetches a fixed commit and its worker image
+(7 GB download, about 35 GB of disk while unpacking).
+
+**Status:** the adapter is written against that commit but has not been run yet. Test it
+on a local app first.
+
+Its agents call the model from inside the container, so the gateway offers them one
+extra route to OpenRouter chat completions and adds the key there. The agent never
+sees the key. Cairn records facts without a severity.
+
+## Add a framework
+
+Write a class with `problems`, `start`, `poll` and `collect` (see
+`harness/frameworks/base.py`) and list it in `harness/frameworks/__init__.py`. Attach
+its container to `run.fence.network` and label it as the Cairn adapter does.
+
+## Try it on a local app
+
+Point a made-up host at something on your own machine:
+
+```json
+"domains": ["shop.test"],
+"lab_upstreams": {"shop.test": "host.docker.internal:3001"}
+```
+
+Then run with `--target http://shop.test:3001`.

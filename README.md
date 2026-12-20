@@ -71,6 +71,10 @@ Strix are autonomous AI penetration testing agents that act just like real hacke
 - **Bug Bounty Automation** - Automate bug bounty research and generate PoCs for faster reporting
 - **CI/CD Integration** - Run tests in CI/CD to block vulnerabilities before reaching production
 
+## Guarded runs in this fork
+
+This fork adds a runner that keeps Strix or Cairn inside an approved scope, testing window and hour cap, behind a network fence. Set it up with `bash setup.sh`, then follow [harness/README.md](harness/README.md).
+
 ## 🚀 Quick Start
 
 **Prerequisites:**
