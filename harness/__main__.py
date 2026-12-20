@@ -15,6 +15,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import requests
+
+from harness import compare, evidence, passive
 from harness.fence import (
     IMAGE,
     LABEL,
@@ -70,6 +73,21 @@ def free_memory() -> int:
     return 0
 
 
+def key_credit(key: str) -> float | None:
+    """What the OpenRouter key may still spend, or None when it has no limit or can't be read."""
+    try:
+        response = requests.get(
+            "https://openrouter.ai/api/v1/key",
+            headers={"Authorization": f"Bearer {key}"},
+            timeout=20,
+        )
+        response.raise_for_status()
+        left = response.json()["data"].get("limit_remaining")
+    except (requests.RequestException, ValueError, KeyError):
+        return None
+    return None if left is None else float(left)
+
+
 def problems(scope: Scope, framework: Framework) -> list[str]:
     found = docker_problems(connect_docker()) + framework.problems()
     model, key, _ = model_settings()
@@ -77,6 +95,11 @@ def problems(scope: Scope, framework: Framework) -> list[str]:
         found.append(f"the model must go through OpenRouter (STRIX_LLM is {model or 'unset'!r})")
     if not key:
         found.append("no API key set (LLM_API_KEY)")
+    elif (left := key_credit(key)) is not None and left < scope.max_budget_usd:
+        found.append(
+            f"the OpenRouter key has ${left:.4f} of its spend limit left, "
+            f"less than this scope's budget of ${scope.max_budget_usd}"
+        )
     if free_memory() < memory_bytes(scope.memory):
         free = free_memory() // 1024**2
         found.append(f"only {free} MB memory free, the sandbox may use {scope.memory}")
@@ -173,6 +196,7 @@ def _guarded_run(
         "findings": outcome.findings,
     }
     report = write_reports(run_dir, result)
+    evidence.write(run_dir / "evidence.jsonl", evidence.for_run(run_dir))
     say(f"ended: {ended}. {result['verdict']}")
     say(f"report: {report}")
     return 0 if ended == "finished" else 3
@@ -253,6 +277,26 @@ def _disconnect(client: Any, run_id: str, lab: str) -> None:
         network.remove()
 
 
+def cmd_discover(args: argparse.Namespace) -> int:
+    found = passive.Discovery(args.domain)
+    result = found.run()
+    folder = args.out or RUNS_DIR / f"discovery-{found.domain}"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "discovery.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    (folder / "signoff.md").write_text(passive.signoff_sheet(result), encoding="utf-8")
+    evidence.write(folder / "evidence.jsonl", found.evidence)
+    say(f"{len(result['assets'])} hosts, {len(result['errors'])} failed lookups, in {folder}")
+    return 1 if result["errors"] else 0
+
+
+def cmd_compare(args: argparse.Namespace) -> int:
+    runs = [compare.load_run(path) for path in args.run]
+    found = json.loads(args.discovery.read_text(encoding="utf-8")) if args.discovery else None
+    for path in compare.write(compare.build(runs, found), args.out):
+        say(f"wrote {path}")
+    return 0
+
+
 def cmd_cleanup(_args: argparse.Namespace) -> int:
     with single_run(STATE_DIR):
         removed = remove_resources(connect_docker())
@@ -268,12 +312,21 @@ def parser() -> argparse.ArgumentParser:
         ("run", cmd_run, "run a framework behind the fence"),
         ("verify-fence", cmd_verify_fence, "test the fence with local containers"),
         ("cleanup", cmd_cleanup, "remove leftovers of a crashed run"),
+        ("discover", cmd_discover, "passive discovery of a domain's public records"),
+        ("compare", cmd_compare, "side-by-side report of several runs"),
     ):
         command = commands.add_parser(name, help=text)
         command.set_defaults(handler=handler)
         if name in ("check", "run"):
             command.add_argument("--scope", type=Path, default=Path("scope.json"))
             command.add_argument("--framework", choices=sorted(FRAMEWORKS), default="strix")
+        if name == "discover":
+            command.add_argument("domain")
+            command.add_argument("--out", type=Path)
+        if name == "compare":
+            command.add_argument("run", type=Path, nargs="+", help="run folders")
+            command.add_argument("--discovery", type=Path, help="discovery.json to include")
+            command.add_argument("--out", type=Path, default=RUNS_DIR / "comparison")
         if name == "run":
             command.add_argument("--target", action="append", required=True, metavar="URL")
             command.add_argument("--dry-run", action="store_true", help="check limits and exit")
