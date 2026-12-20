@@ -123,7 +123,7 @@ behind. It only touches containers and networks the runner made.
 |---|---|
 | Network fence | The sandbox is on an isolated Docker network. Its only neighbour is the gateway container |
 | Scope | Checked against `scope.json` before the start, then per request by the gateway |
-| Non-invasive | The gateway passes only GET, HEAD and OPTIONS without a body. Strix also checks risky commands |
+| Non-invasive | The gateway passes only GET, HEAD and OPTIONS without a body. Strix also checks risky commands, with DeepSeek V4.1 Flash as judge for every run (`HARNESS_JUDGE_MODEL` to change it; the judge must accept reasoning turned off, which GLM-5.3 does not) |
 | Rate and request cap | Gateway |
 | Window and hour caps | The runner kills the framework and its containers. The gateway also shuts itself at the same time |
 | Memory, CPU, processes | Docker limits on the sandbox |

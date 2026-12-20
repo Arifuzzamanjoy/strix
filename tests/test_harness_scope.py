@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from harness.frameworks.base import RunContext
+from harness.frameworks.strix import JUDGE_MODEL, config_env
 from harness.scope import HourLedger, ScopeError, deadline, load_scope, memory_bytes, single_run
 
 
@@ -122,3 +124,26 @@ def test_one_run_at_a_time(tmp_path: Path) -> None:
 def test_memory_units() -> None:
     assert memory_bytes("2g") == 2 * 1024**3
     assert memory_bytes("512m") == 512 * 1024**2
+
+
+def test_strix_gets_a_judge_that_allows_reasoning_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def env(mode: str) -> dict[str, str]:
+        run = RunContext(
+            "r",
+            tmp_path,
+            make(tmp_path, mode=mode),
+            [],
+            None,
+            "openrouter/z-ai/glm-5.3",
+            "key",
+            None,
+            60,
+        )  # type: ignore[arg-type]
+        return config_env(run)
+
+    assert env("non-invasive")["STRIX_ACTION_APPROVAL_MODEL"] == JUDGE_MODEL
+    assert "STRIX_ACTION_APPROVALS" not in env("active")
+    monkeypatch.setenv("HARNESS_JUDGE_MODEL", "openrouter/other/judge")
+    assert env("non-invasive")["STRIX_ACTION_APPROVAL_MODEL"] == "openrouter/other/judge"

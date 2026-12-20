@@ -20,6 +20,29 @@ if TYPE_CHECKING:
 
 
 FOUND_VULNERABILITIES = 2
+# Strix's approval judge turns model reasoning off, and some models refuse that
+# (GLM-5.3 on OpenRouter answers 400), which then blocks every command. One fixed
+# judge also keeps runs with different models gated the same way.
+JUDGE_MODEL = "openrouter/deepseek/deepseek-v4.1-flash"
+
+
+def config_env(run: RunContext) -> dict[str, str]:
+    """Settings for Strix's private config file."""
+    settings = {
+        "STRIX_LLM": run.model,
+        "LLM_API_KEY": run.api_key,
+        "STRIX_TELEMETRY": "0",
+        "STRIX_RUNTIME_BACKEND": "fenced",
+    }
+    if run.api_base:
+        settings["LLM_API_BASE"] = run.api_base
+    if run.scope.mode == "non-invasive":
+        settings |= {
+            "STRIX_ACTION_APPROVALS": "1",
+            "STRIX_ACTION_APPROVAL_MODE": "auto",
+            "STRIX_ACTION_APPROVAL_MODEL": os.environ.get("HARNESS_JUDGE_MODEL", JUDGE_MODEL),
+        }
+    return settings
 
 
 class Strix(Framework):
@@ -35,16 +58,7 @@ class Strix(Framework):
 
     def start(self, run: RunContext) -> None:
         # A private config, so run settings never land in ~/.strix.
-        settings = {
-            "STRIX_LLM": run.model,
-            "LLM_API_KEY": run.api_key,
-            "STRIX_TELEMETRY": "0",
-            "STRIX_RUNTIME_BACKEND": "fenced",
-        }
-        if run.api_base:
-            settings["LLM_API_BASE"] = run.api_base
-        if run.scope.mode == "non-invasive":
-            settings |= {"STRIX_ACTION_APPROVALS": "1", "STRIX_ACTION_APPROVAL_MODE": "auto"}
+        settings = config_env(run)
         self._config = run.run_dir / ".strix-config.json"
         self._config.touch(mode=0o600)
         self._config.write_text(json.dumps({"env": settings}), encoding="utf-8")
