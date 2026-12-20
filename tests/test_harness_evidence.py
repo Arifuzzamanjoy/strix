@@ -245,3 +245,16 @@ def test_key_credit_reads_the_limit(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(runner.requests, "get", offline)
     assert runner.key_spent("k") is None
+
+
+def test_budget_stop_marks_a_run_partial(tmp_path: Path) -> None:
+    folder = make_run(tmp_path / "a", "a", "openrouter/z-ai/glm-5.3", [])
+    strix_dir = folder / "strix_runs" / "x"
+    strix_dir.mkdir(parents=True)
+    (strix_dir / "run.json").write_text("{}")
+    (strix_dir / "strix.log").write_text(
+        "agent 1 reached the scan budget limit; stopping the scan\n"
+    )
+    run = compare.load_run(folder)
+    assert run["ended"] == "budget cap reached"
+    assert run["coverage"] == "partial"

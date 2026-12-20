@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 
 FOUND_VULNERABILITIES = 2
+BUDGET_STOP = "reached the scan budget limit"
 # Strix's approval judge turns model reasoning off, and some models refuse that
 # (GLM-5.3 on OpenRouter answers 400), which then blocks every command. One fixed
 # judge also keeps runs with different models gated the same way.
@@ -43,6 +44,15 @@ def config_env(run: RunContext) -> dict[str, str]:
             "STRIX_ACTION_APPROVAL_MODEL": os.environ.get("HARNESS_JUDGE_MODEL", JUDGE_MODEL),
         }
     return settings
+
+
+def stopped_at_budget(folder: Path) -> bool:
+    """Strix ends with status 'completed' even when its budget stopped it."""
+    log = folder / "strix.log"
+    if not log.is_file():
+        return False
+    with log.open(encoding="utf-8", errors="replace") as lines:
+        return any(BUDGET_STOP in line for line in lines)
 
 
 class Strix(Framework):
@@ -106,6 +116,7 @@ class Strix(Framework):
         keys = ("executive_summary", "methodology", "technical_analysis", "recommendations")
         cost = (record.get("llm_usage") or {}).get("cost")
         return Outcome(
+            cut_short="budget cap reached" if stopped_at_budget(folder) else "",
             summary={key: str(results[key]) for key in keys if results.get(key)},
             findings=[item for item in read_vulnerabilities(folder) if isinstance(item, dict)],
             cost_usd=cost,

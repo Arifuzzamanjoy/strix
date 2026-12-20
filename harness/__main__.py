@@ -191,6 +191,8 @@ def _guarded_run(
     with (run_dir / "requests.jsonl").open("w", encoding="utf-8") as output:
         output.writelines(json.dumps(entry) + "\n" for entry in log)
     outcome = framework.collect(run)
+    if ended == "finished" and outcome.cut_short:
+        ended = outcome.cut_short
     spent_after = key_spent(key)
     key_spend = None
     if spent_before is not None and spent_after is not None:

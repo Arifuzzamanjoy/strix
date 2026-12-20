@@ -57,6 +57,8 @@ class Outcome:
     findings: list[dict[str, Any]] = field(default_factory=list)
     cost_usd: float | None = None
     note: str = ""
+    # Set when the framework stopped itself early, for example at its budget.
+    cut_short: str = ""
 
 
 class Framework(ABC):

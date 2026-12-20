@@ -12,6 +12,7 @@ from reportlab.lib.units import mm
 from reportlab.platypus import Flowable, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from harness import evidence
+from harness.frameworks.strix import stopped_at_budget
 from strix.interface.viewer import report_pdf as pdf
 
 
@@ -28,6 +29,11 @@ def load_run(run_dir: Path) -> dict[str, Any]:
     result: dict[str, Any] = json.loads((run_dir / "result.json").read_text(encoding="utf-8"))
     result["evidence"] = evidence.for_run(run_dir)
     result["label"] = f"{result['framework']} / {result['model'].removeprefix('openrouter/')}"
+    if result["ended"] == "finished" and any(
+        stopped_at_budget(path.parent) for path in run_dir.glob("strix_runs/*/run.json")
+    ):
+        # Older runs recorded a budget stop as finished.
+        result["ended"] = "budget cap reached"
     partial = result["ended"] != "finished" or result["requests"]["forwarded"] == 0
     result["coverage"] = "partial" if partial else "complete"
     return result
