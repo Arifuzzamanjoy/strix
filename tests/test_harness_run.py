@@ -1,0 +1,120 @@
+"""Time stop, reports and adapter plumbing."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import time
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
+
+from pypdf import PdfReader
+
+from harness import strix_entry
+from harness.frameworks import FRAMEWORKS, Framework
+from harness.frameworks.base import Outcome
+from harness.frameworks.cairn import Cairn
+from harness.report import verdict, write_reports
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    import pytest
+
+
+class Stubborn(Framework):
+    """Ignores SIGTERM and leaves a child behind."""
+
+    name = "stubborn"
+
+    def problems(self) -> list[str]:
+        return []
+
+    def start(self, run: Any) -> None:
+        script = "trap '' TERM; sleep 300 & echo $! > child; while :; do sleep 1; done"
+        self.process = self.spawn(run, ["bash", "-c", script], "log", {**os.environ}, run.run_dir)
+
+    def poll(self) -> int | None:
+        return self.process.poll()
+
+    def collect(self, run: Any) -> Outcome:  # noqa: ARG002
+        return Outcome()
+
+
+def test_stop_kills_the_whole_process_group(tmp_path: Path) -> None:
+    framework = Stubborn()
+    framework.start(SimpleNamespace(run_dir=tmp_path, seconds=60))
+    child = tmp_path / "child"
+    while not child.exists() or not child.read_text().strip():
+        time.sleep(0.05)
+    framework.stop()
+    assert framework.poll() is not None
+    state = subprocess.run(  # noqa: S603
+        ["ps", "-o", "stat=", "-p", child.read_text().strip()],  # noqa: S607
+        check=False,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert state == "" or state.startswith("Z")
+
+
+def test_started_process_carries_its_own_time_limit(tmp_path: Path) -> None:
+    run: Any = SimpleNamespace(run_dir=tmp_path, seconds=1)
+    process = Stubborn().spawn(run, ["sleep", "60"], "log", {**os.environ}, tmp_path)
+    assert process.wait(timeout=10) == 124
+
+
+def test_cairn_config_stays_inside_the_fence(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CAIRN_MOCK", raising=False)
+    fence = SimpleNamespace(network="pt-1-in")
+    run: Any = SimpleNamespace(fence=fence, model="openrouter/a/b", api_key="real-key")
+    config = Cairn()._dispatch_config(run)
+    assert config["container"]["network_mode"] == "pt-1-in"
+    assert config["workers"][0]["env"]["PI_MODEL"] == "a/b"
+    assert "real-key" not in json.dumps(config)
+
+
+def test_both_frameworks_are_registered() -> None:
+    assert {"strix", "cairn"} <= set(FRAMEWORKS)
+    assert all(issubclass(item, Framework) for item in FRAMEWORKS.values())
+
+
+def test_verdict_never_calls_an_empty_run_tested() -> None:
+    assert "Nothing was tested" in verdict("finished", 0)
+    assert "incomplete" in verdict("run hour cap reached", 5)
+
+
+def test_pdf_is_written_locally(tmp_path: Path) -> None:
+    result = {
+        "run_id": "abc",
+        "engagement": "demo",
+        "framework": "strix",
+        "model": "openrouter/x",
+        "mode": "non-invasive",
+        "targets": ["https://example.com"],
+        "started": "2026-12-20T10:00:00+00:00",
+        "minutes": 3.0,
+        "ended": "finished",
+        "verdict": verdict("finished", 4),
+        "requests": {"forwarded": 4, "blocked": 1, "failed": 0},
+        "cost_usd": None,
+        "note": "",
+        "summary": {"executive_summary": "# Summary\nMissing <b>headers</b> & more"},
+        "findings": [{"title": "No CSP header", "severity": "low", "description": "`CSP` unset"}],
+    }
+    path = write_reports(tmp_path, result)
+    text = "".join(page.extract_text() for page in PdfReader(path).pages)
+    assert "No CSP header" in text
+    assert "Requests sent to the target: 4" in text
+    assert json.loads((tmp_path / "result.json").read_text())["run_id"] == "abc"
+
+
+async def test_strix_reaches_its_proxy_through_the_gateway(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(strix_entry.ENDPOINT_ENV, "127.0.0.1:4000")
+    session = object.__new__(strix_entry.FencedSession)
+    endpoint = await session._resolve_exposed_port(48080)
+    assert (endpoint.host, endpoint.port) == ("127.0.0.1", 4000)

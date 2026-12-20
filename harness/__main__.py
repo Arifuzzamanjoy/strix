@@ -1,0 +1,299 @@
+"""Command line for the guarded runner."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import secrets
+import signal
+import sys
+import time
+from collections import Counter
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from harness.fence import (
+    IMAGE,
+    LABEL,
+    Fence,
+    FenceError,
+    LlmRoute,
+    docker_problems,
+    remove_resources,
+)
+from harness.frameworks import FRAMEWORKS, Outcome, RunContext
+from harness.report import verdict, write_reports
+from harness.scope import (
+    HourLedger,
+    Scope,
+    ScopeError,
+    Target,
+    deadline,
+    load_scope,
+    memory_bytes,
+    single_run,
+)
+from strix.runtime.docker_connection import connect_docker
+
+
+if TYPE_CHECKING:
+    from harness.frameworks import Framework
+
+
+ROOT = Path(__file__).resolve().parents[1]
+STATE_DIR = ROOT / ".pentest-state"
+RUNS_DIR = ROOT / "pentest_runs"
+CONFIG_PATH = Path.home() / ".strix" / "cli-config.json"
+
+
+def say(text: str) -> None:
+    sys.stdout.write(f"{text}\n")
+    sys.stdout.flush()
+
+
+def model_settings() -> tuple[str, str, str | None]:
+    """Model, key and optional base URL: environment first, then the Strix config."""
+    stored: dict[str, str] = {}
+    if CONFIG_PATH.exists():
+        stored = json.loads(CONFIG_PATH.read_text(encoding="utf-8")).get("env", {})
+    merged = {**stored, **os.environ}
+    return merged.get("STRIX_LLM", ""), merged.get("LLM_API_KEY", ""), merged.get("LLM_API_BASE")
+
+
+def free_memory() -> int:
+    for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+        if line.startswith("MemAvailable:"):
+            return int(line.split()[1]) * 1024
+    return 0
+
+
+def problems(scope: Scope, framework: Framework) -> list[str]:
+    found = docker_problems(connect_docker()) + framework.problems()
+    model, key, _ = model_settings()
+    if not model.startswith("openrouter/"):
+        found.append(f"the model must go through OpenRouter (STRIX_LLM is {model or 'unset'!r})")
+    if not key:
+        found.append("no API key set (LLM_API_KEY)")
+    if free_memory() < memory_bytes(scope.memory):
+        free = free_memory() // 1024**2
+        found.append(f"only {free} MB memory free, the sandbox may use {scope.memory}")
+    return found
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    scope = load_scope(args.scope)
+    found = problems(scope, FRAMEWORKS[args.framework]())
+    try:
+        used = HourLedger(STATE_DIR, scope.engagement).used_hours()
+        stop_at, reason = deadline(scope, datetime.now(UTC), used)
+        say(f"a run started now would stop by {stop_at:%Y-%m-%d %H:%M %Z} ({reason})")
+    except ScopeError as exc:
+        found.append(str(exc))
+    for problem in found:
+        say(f"MISSING  {problem}")
+    if not found:
+        say("ready")
+    return 1 if found else 0
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    scope = load_scope(args.scope)
+    targets = [scope.check_target(url) for url in args.target]
+    framework = FRAMEWORKS[args.framework]()
+    ledger = HourLedger(STATE_DIR, scope.engagement)
+    with single_run(STATE_DIR):
+        started = datetime.now(UTC)
+        stop_at, limit = deadline(scope, started, ledger.used_hours())
+        if found := problems(scope, framework):
+            raise ScopeError("; ".join(found))
+        say(f"targets: {', '.join(t.url for t in targets)}  mode: {scope.mode}")
+        say(f"hard stop: {stop_at:%Y-%m-%d %H:%M:%S %Z} ({limit})")
+        if args.dry_run:
+            return 0
+        return _guarded_run(scope, targets, framework, ledger, started, stop_at, limit)
+
+
+def _guarded_run(
+    scope: Scope,
+    targets: list[Target],
+    framework: Framework,
+    ledger: HourLedger,
+    started: datetime,
+    stop_at: datetime,
+    limit: str,
+) -> int:
+    run_id = secrets.token_hex(4)
+    run_dir = RUNS_DIR / f"{started:%Y%m%d-%H%M%S}-{framework.name}-{run_id}"
+    run_dir.mkdir(parents=True)
+    model, key, base = model_settings()
+    fence = Fence(run_id, scope, targets, stop_at)
+    seconds = max(1, int((stop_at - started).total_seconds()))
+    run = RunContext(run_id, run_dir, scope, targets, fence, model, key, base, seconds)
+    ended, outcome, log = "stopped by an error", Outcome(), []
+    try:
+        fence.up(LlmRoute(key, scope.max_budget_usd) if framework.needs_llm_route else None)
+        framework.start(run)
+        say(f"running {framework.name}, output in {run_dir}")
+        ended = _watch(framework, fence, ledger, run_id, started, stop_at, limit)
+    except KeyboardInterrupt:
+        ended = "stopped by the operator"
+    finally:
+        # A second Ctrl-C must not leave a sandbox behind.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            framework.stop()
+        finally:
+            log = fence.requests()
+            fence.down()
+            elapsed = (datetime.now(UTC) - started).total_seconds()
+            ledger.record(run_id, elapsed)
+    with (run_dir / "requests.jsonl").open("w", encoding="utf-8") as output:
+        output.writelines(json.dumps(entry) + "\n" for entry in log)
+    outcome = framework.collect(run)
+    counts = Counter(entry["event"] for entry in log if entry.get("kind") == "target")
+    result: dict[str, Any] = {
+        "run_id": run_id,
+        "engagement": scope.engagement,
+        "framework": framework.name,
+        "model": model,
+        "mode": scope.mode,
+        "targets": [target.url for target in targets],
+        "started": started.isoformat(timespec="seconds"),
+        "minutes": round(elapsed / 60, 1),
+        "ended": ended,
+        "verdict": verdict(ended, counts["forwarded"]),
+        "requests": {name: counts[name] for name in ("forwarded", "blocked", "failed")},
+        "cost_usd": outcome.cost_usd,
+        "note": outcome.note,
+        "summary": outcome.summary,
+        "findings": outcome.findings,
+    }
+    report = write_reports(run_dir, result)
+    say(f"ended: {ended}. {result['verdict']}")
+    say(f"report: {report}")
+    return 0 if ended == "finished" else 3
+
+
+def _watch(
+    framework: Framework,
+    fence: Fence,
+    ledger: HourLedger,
+    run_id: str,
+    started: datetime,
+    stop_at: datetime,
+    limit: str,
+) -> str:
+    while True:
+        now = datetime.now(UTC)
+        ledger.record(run_id, (now - started).total_seconds())
+        if now >= stop_at:
+            return limit
+        if (code := framework.poll()) is not None:
+            return "finished" if code == 0 else f"framework failed (exit {code}, see framework.log)"
+        if not fence.alive():
+            return limit if datetime.now(UTC) >= stop_at else "the gateway stopped"
+        time.sleep(min(2.0, max(0.1, (stop_at - now).total_seconds())))
+
+
+def cmd_verify_fence(_args: argparse.Namespace) -> int:
+    """Try to break out of the fence using only throwaway local containers."""
+    client = connect_docker()
+    if found := docker_problems(client):
+        raise FenceError("; ".join(found))
+    run_id = secrets.token_hex(4)
+    lab = f"pt-{run_id}-lab"
+    stop_at = datetime.now(UTC) + timedelta(minutes=5)
+    scope = Scope("fence-check", ["lab.test"], None, stop_at.date())  # type: ignore[arg-type]
+    scope = replace(scope, requests_per_second=20, lab_upstreams={"lab.test": f"{lab}:8000"})
+    leaks: list[str] = []
+    with single_run(STATE_DIR):
+        try:
+            client.containers.run(
+                IMAGE,
+                name=lab,
+                entrypoint=["python3", "-m", "http.server", "8000", "-d", "/usr/share/doc"],
+                command=[],
+                labels={LABEL: run_id},
+                network="none",
+                mem_limit="128m",
+                detach=True,
+            )
+            client.networks.get("none").disconnect(lab)
+            for url in ("http://lab.test", "https://lab.test"):
+                fence = Fence(run_id, scope, [scope.check_target(url)], stop_at)
+                try:
+                    fence.up(connect_to=lab)
+                    leaks += fence.probe()
+                finally:
+                    for suffix in ("gateway", "sandbox"):
+                        _remove_one(client, f"pt-{run_id}-{suffix}")
+                    _disconnect(client, run_id, lab)
+        finally:
+            remove_resources(client, run_id)
+    for leak in leaks:
+        say(f"LEAK  {leak}")
+    if not leaks:
+        say("fence holds: host, internet, DNS, other hosts and POST were all blocked")
+    return 1 if leaks else 0
+
+
+def _remove_one(client: Any, name: str) -> None:
+    for container in client.containers.list(all=True, filters={"name": f"^{name}$"}):
+        container.remove(force=True)
+
+
+def _disconnect(client: Any, run_id: str, lab: str) -> None:
+    for network in client.networks.list(filters={"label": f"{LABEL}={run_id}"}):
+        if network.name.endswith("-out"):
+            network.disconnect(lab, force=True)
+        network.remove()
+
+
+def cmd_cleanup(_args: argparse.Namespace) -> int:
+    with single_run(STATE_DIR):
+        removed = remove_resources(connect_docker())
+    say("\n".join(f"removed {name}" for name in removed) or "nothing to remove")
+    return 0
+
+
+def parser() -> argparse.ArgumentParser:
+    root = argparse.ArgumentParser(prog="harness", description=__doc__)
+    commands = root.add_subparsers(dest="command", required=True)
+    for name, handler, text in (
+        ("check", cmd_check, "report what is missing"),
+        ("run", cmd_run, "run a framework behind the fence"),
+        ("verify-fence", cmd_verify_fence, "test the fence with local containers"),
+        ("cleanup", cmd_cleanup, "remove leftovers of a crashed run"),
+    ):
+        command = commands.add_parser(name, help=text)
+        command.set_defaults(handler=handler)
+        if name in ("check", "run"):
+            command.add_argument("--scope", type=Path, default=Path("scope.json"))
+            command.add_argument("--framework", choices=sorted(FRAMEWORKS), default="strix")
+        if name == "run":
+            command.add_argument("--target", action="append", required=True, metavar="URL")
+            command.add_argument("--dry-run", action="store_true", help="check limits and exit")
+    return root
+
+
+def _interrupt(_signum: int, _frame: object) -> None:
+    raise KeyboardInterrupt
+
+
+def main() -> int:
+    args = parser().parse_args()
+    signal.signal(signal.SIGTERM, _interrupt)
+    signal.signal(signal.SIGHUP, _interrupt)
+    try:
+        return int(args.handler(args))
+    except (ScopeError, FenceError) as exc:
+        say(f"refused: {exc}")
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
