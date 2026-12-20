@@ -237,3 +237,11 @@ def test_key_credit_reads_the_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     assert runner.key_credit("k") == 0.0
     monkeypatch.setattr(runner.requests, "get", lambda *_a, **_k: Reply({"limit_remaining": None}))
     assert runner.key_credit("k") is None
+    monkeypatch.setattr(runner.requests, "get", lambda *_a, **_k: Reply({"usage": 1.25}))
+    assert runner.key_spent("k") == 1.25
+
+    def offline(*_a: object, **_k: object) -> Reply:
+        raise runner.requests.ConnectionError
+
+    monkeypatch.setattr(runner.requests, "get", offline)
+    assert runner.key_spent("k") is None

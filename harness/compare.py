@@ -114,7 +114,8 @@ def markdown(view: dict[str, Any]) -> str:
         ("Ended because", "ended"),
         ("Coverage", "coverage"),
         ("Minutes", "minutes"),
-        ("Cost (USD)", "cost_usd"),
+        ("Cost reported by framework (USD)", "cost_usd"),
+        ("Spend on the key (USD)", "key_spend_usd"),
     ):
         out.append(f"| {name} | " + " | ".join(_shown(r.get(key)) for r in runs) + " |")
     for name in ("forwarded", "blocked", "failed"):
@@ -185,7 +186,12 @@ def _pdf(view: dict[str, Any], path: Path) -> None:
     if view["partial"]:
         story.append(Paragraph("<b>Partial coverage:</b> at least one run was cut short.", body))
     facts = [head]
-    for name, key in (("Ended", "ended"), ("Coverage", "coverage"), ("Cost (USD)", "cost_usd")):
+    for name, key in (
+        ("Ended", "ended"),
+        ("Coverage", "coverage"),
+        ("Cost (USD)", "cost_usd"),
+        ("Key spend (USD)", "key_spend_usd"),
+    ):
         facts.append([name, *(_shown(r.get(key)) for r in runs)])
     facts.append(["Requests sent", *(str(r["requests"]["forwarded"]) for r in runs)])
     story += [pdf._section(styles, "Runs (observed)"), Spacer(1, 8), table(facts), Spacer(1, 16)]

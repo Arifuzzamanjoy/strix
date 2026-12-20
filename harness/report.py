@@ -24,6 +24,10 @@ SECTIONS = (
 )
 
 
+def _money(value: float | None) -> str:
+    return "unknown" if value is None else f"${value:.4f}"
+
+
 def write_reports(run_dir: Path, result: dict[str, Any]) -> Path:
     (run_dir / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     output = run_dir / "report.pdf"
@@ -65,7 +69,8 @@ def run_facts(result: dict[str, Any]) -> str:
         f"- Requests sent to the target: {requests['forwarded']}",
         f"- Requests blocked by the gateway: {requests['blocked']}",
         f"- Requests that failed: {requests['failed']}",
-        f"- Model cost: {'unknown' if cost is None else f'${cost:.4f}'}",
+        f"- Model cost reported by the framework: {'unknown' if cost is None else f'${cost:.4f}'}",
+        f"- Spend on the OpenRouter key during the run: {_money(result.get('key_spend_usd'))}",
         f"- Framework note: {result['note']}",
         "",
         f"**{result['verdict']}**",

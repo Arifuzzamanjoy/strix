@@ -73,8 +73,8 @@ def free_memory() -> int:
     return 0
 
 
-def key_credit(key: str) -> float | None:
-    """What the OpenRouter key may still spend, or None when it has no limit or can't be read."""
+def key_status(key: str) -> dict[str, Any]:
+    """OpenRouter's record of the key: limit, what is left and what it has spent."""
     try:
         response = requests.get(
             "https://openrouter.ai/api/v1/key",
@@ -82,10 +82,21 @@ def key_credit(key: str) -> float | None:
             timeout=20,
         )
         response.raise_for_status()
-        left = response.json()["data"].get("limit_remaining")
-    except (requests.RequestException, ValueError, KeyError):
-        return None
+        data: dict[str, Any] = response.json()["data"]
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        return {}
+    return data
+
+
+def key_credit(key: str) -> float | None:
+    """What the OpenRouter key may still spend, or None when it has no limit or can't be read."""
+    left = key_status(key).get("limit_remaining")
     return None if left is None else float(left)
+
+
+def key_spent(key: str) -> float | None:
+    spent = key_status(key).get("usage")
+    return None if spent is None else float(spent)
 
 
 def problems(scope: Scope, framework: Framework) -> list[str]:
@@ -156,6 +167,9 @@ def _guarded_run(
     seconds = max(1, int((stop_at - started).total_seconds()))
     run = RunContext(run_id, run_dir, scope, targets, fence, model, key, base, seconds)
     ended, outcome, log = "stopped by an error", Outcome(), []
+    # The framework's own figure can miss calls it makes on the side, such as
+    # Strix's approval judge. The key's total spend counts everything.
+    spent_before = key_spent(key)
     try:
         fence.up(LlmRoute(key, scope.max_budget_usd) if framework.needs_llm_route else None)
         framework.start(run)
@@ -177,6 +191,10 @@ def _guarded_run(
     with (run_dir / "requests.jsonl").open("w", encoding="utf-8") as output:
         output.writelines(json.dumps(entry) + "\n" for entry in log)
     outcome = framework.collect(run)
+    spent_after = key_spent(key)
+    key_spend = None
+    if spent_before is not None and spent_after is not None:
+        key_spend = round(spent_after - spent_before, 6)
     counts = Counter(entry["event"] for entry in log if entry.get("kind") == "target")
     result: dict[str, Any] = {
         "run_id": run_id,
@@ -191,6 +209,7 @@ def _guarded_run(
         "verdict": verdict(ended, counts["forwarded"]),
         "requests": {name: counts[name] for name in ("forwarded", "blocked", "failed")},
         "cost_usd": outcome.cost_usd,
+        "key_spend_usd": key_spend,
         "note": outcome.note,
         "summary": outcome.summary,
         "findings": outcome.findings,
