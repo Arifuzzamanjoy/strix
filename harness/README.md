@@ -18,6 +18,14 @@ bash setup.sh            # asks for the OpenRouter key
 uv run --no-sync python -m harness verify-fence
 ```
 
+The model and key can also go in a `.env` file, which git ignores. It is read by
+`check` and `run`, and a variable set in the shell wins over it:
+
+```bash
+install -m 600 example.env .env
+nano .env                # fill in LLM_API_KEY
+```
+
 `setup.sh` keeps existing settings and can be run again. `bash setup.sh --check`
 only reports.
 

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import requests
+from dotenv import dotenv_values
 
 from harness import compare, evidence, passive
 from harness.fence import (
@@ -49,6 +50,7 @@ if TYPE_CHECKING:
 ROOT = Path(__file__).resolve().parents[1]
 STATE_DIR = ROOT / ".pentest-state"
 RUNS_DIR = ROOT / "pentest_runs"
+ENV_PATH = ROOT / ".env"
 CONFIG_PATH = Path.home() / ".strix" / "cli-config.json"
 
 
@@ -58,11 +60,13 @@ def say(text: str) -> None:
 
 
 def model_settings() -> tuple[str, str, str | None]:
-    """Model, key and optional base URL: environment first, then the Strix config."""
+    """Model, key and optional base URL: environment, then .env, then the Strix config."""
     stored: dict[str, str] = {}
     if CONFIG_PATH.exists():
         stored = json.loads(CONFIG_PATH.read_text(encoding="utf-8")).get("env", {})
-    merged = {**stored, **os.environ}
+    # An empty line in .env means "not set", so it must not hide a saved value.
+    local = {name: value for name, value in dotenv_values(ENV_PATH).items() if value}
+    merged = {**stored, **local, **os.environ}
     return merged.get("STRIX_LLM", ""), merged.get("LLM_API_KEY", ""), merged.get("LLM_API_BASE")
 
 

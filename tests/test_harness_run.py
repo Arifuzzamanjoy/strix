@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from pypdf import PdfReader
 
+import harness.__main__ as runner
 from harness import strix_entry
 from harness.frameworks import FRAMEWORKS, Framework
 from harness.frameworks.base import Outcome
@@ -118,3 +119,18 @@ async def test_strix_reaches_its_proxy_through_the_gateway(
     session = object.__new__(strix_entry.FencedSession)
     endpoint = await session._resolve_exposed_port(48080)
     assert (endpoint.host, endpoint.port) == ("127.0.0.1", 4000)
+
+
+def test_env_file_sits_between_the_shell_and_the_saved_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, env = tmp_path / "config.json", tmp_path / ".env"
+    config.write_text('{"env": {"STRIX_LLM": "saved", "LLM_API_KEY": "saved"}}', encoding="utf-8")
+    env.write_text("STRIX_LLM=file\nLLM_API_KEY=\n", encoding="utf-8")
+    monkeypatch.setattr(runner, "CONFIG_PATH", config)
+    monkeypatch.setattr(runner, "ENV_PATH", env)
+    for name in ("STRIX_LLM", "LLM_API_KEY", "LLM_API_BASE"):
+        monkeypatch.delenv(name, raising=False)
+    assert runner.model_settings() == ("file", "saved", None)
+    monkeypatch.setenv("STRIX_LLM", "shell")
+    assert runner.model_settings()[0] == "shell"
