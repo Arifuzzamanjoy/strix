@@ -67,8 +67,9 @@ def from_gateway(entries: list[dict[str, Any]], run: dict[str, Any]) -> list[Evi
         if entry.get("kind") != "target":
             continue
         outcome = entry["event"]
-        detail = f"status {entry['status']}, {entry['bytes']} bytes"
-        if outcome != "forwarded":
+        if outcome == "forwarded":
+            detail = f"status {entry['status']}, {entry['bytes']} bytes"
+        else:
             detail = entry.get("reason", "")
         target = f"{entry['host']}:{entry['port']}"
         records.append(

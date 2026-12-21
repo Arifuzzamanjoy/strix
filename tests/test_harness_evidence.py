@@ -258,3 +258,11 @@ def test_budget_stop_marks_a_run_partial(tmp_path: Path) -> None:
     run = compare.load_run(folder)
     assert run["ended"] == "budget cap reached"
     assert run["coverage"] == "partial"
+
+
+def test_blocked_and_failed_requests_are_recorded() -> None:
+    run = {"framework": "strix", "model": "m", "run_id": "r"}
+    entry = {"kind": "target", "method": "GET", "host": "a.test", "port": 80, "path": "/"}
+    log = [{**entry, "event": name, "reason": f"{name} here"} for name in ("blocked", "failed")]
+    records = evidence.from_gateway(log, run)
+    assert [record.raw_output for record in records] == ["blocked here", "failed here"]
