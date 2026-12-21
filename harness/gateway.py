@@ -141,7 +141,8 @@ def connect(target: dict[str, Any], timeout: float) -> http.client.HTTPConnectio
     if upstream:
         host, _, raw_port = upstream.partition(":")
         port, scheme = int(raw_port or 80), "http"
-    address = resolve(host, port, allow_private=bool(upstream))
+    # The runner looks targets up beforehand: in here their names point at this gateway.
+    address = resolve(target.get("address") or host, port, allow_private=bool(upstream))
     connection = http.client.HTTPConnection(address, port, timeout=timeout)
     connection.connect()
     if scheme == "https":

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import json
 import re
 import socket
@@ -84,6 +85,7 @@ class Fence:
 
     def up(self, llm: LlmRoute | None = None, connect_to: str | None = None) -> None:
         """Start the inner network and the gateway. Leaves nothing behind on failure."""
+        config = self._config(llm)
         labels = {LABEL: self.run_id}
         self.client.networks.create(
             self.network,
@@ -94,7 +96,6 @@ class Fence:
             options={"com.docker.network.bridge.gateway_mode_ipv4": "isolated"},
         )
         outer = self.client.networks.create(f"pt-{self.run_id}-out", labels=labels)
-        config = self._config(llm)
         self._gateway = self.client.containers.create(
             IMAGE,
             name=f"pt-{self.run_id}-gateway",
@@ -130,6 +131,8 @@ class Fence:
             }
             if upstream := self.scope.lab_upstreams.get(target.host):
                 entry["upstream"] = upstream
+            else:
+                entry["address"] = _public_address(target.host, target.port)
             targets.append(entry)
         if {t.port for t in self.targets} & {PROXY_PORT, LLM_PORT}:
             raise FenceError(f"ports {PROXY_PORT} and {LLM_PORT} are used by the gateway")
@@ -218,6 +221,19 @@ class Fence:
             if want not in lines
         ]
         return leaks
+
+
+def _public_address(host: str, port: int) -> str:
+    """Look the target up on the host: inside, its name is an alias of the gateway."""
+    try:
+        found = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+    except OSError as exc:
+        raise FenceError(f"cannot look up {host}: {exc}") from exc
+    addresses = [str(item[4][0]) for item in found]
+    public = [a for a in addresses if ipaddress.ip_address(a).is_global]
+    if not public:
+        raise FenceError(f"{host} resolves to a private address")
+    return public[0]
 
 
 def _host_address() -> str:
