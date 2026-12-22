@@ -62,7 +62,7 @@ benchmark config's `cairn_image` at it (a minimal node + `pi` image is enough):
 
 ```bash
 # example: a ~0.5 GB image with the pi CLI the Cairn worker runs
-docker build -t cairn-worker-lite:pi -f containers/cairn-worker-lite.Dockerfile .
+docker build -t cairn-worker-lite:pi -f containers/cairn-worker-lite.Dockerfile containers/
 # then set "cairn_image": "cairn-worker-lite:pi" in bench.json
 ```
 
@@ -115,16 +115,20 @@ Each cell writes a normal run folder under `pentest_runs/<timestamp>-<framework>
 
 The benchmark itself writes `pentest_runs/benchmark-<timestamp>/`:
 
-- `rows.jsonl` — one machine-readable row per run.
-- `RESULTS.md` — a table: status, minutes, requests to the target, blocked, **leads**,
-  confirmed, cost.
+- `RESULTS.md` — a client-readable table (columns below).
+- `results.csv` and `results.json` — the same rows for your own analysis (spreadsheet or code).
+- `rows.jsonl` — one raw machine-readable record per run (all metrics, not just the table).
 
-**Scoring.** The measurable columns are automatic. **Leads** is a coarse auto-count
-(Strix SARIF items not marked "ruled out / no issue", plus Cairn's recorded facts) — the
-detailed findings live in each run's report, and Cairn's richest output is prose in its
-`report.md`, not the fact count. **Confirmed** is left for a person to fill by checking
-each lead against the target's known issues; for Juice Shop that reference list is
-`GET http://<target>/api/Challenges` (107 items).
+The table columns are: **Framework**, **Model**, **Run result**, **Run time (min)**,
+**Requests sent to Juice Shop**, **Proven flaws (with evidence)**, **Unproven suspicions**,
+**Model cost (USD)**.
+
+**Scoring.** Every column except one is automatic. **Unproven suspicions** is a coarse
+auto-count (Strix SARIF items not marked "ruled out / no issue", plus Cairn's recorded
+facts) — the detailed findings live in each run's report, and Cairn's richest output is
+prose in its `report.md`, not the fact count. **Proven flaws (with evidence)** is left
+empty for a person to fill by checking each suspicion against the target's known issues;
+for Juice Shop that reference list is `GET http://<target>/api/Challenges` (107 items).
 
 ## Cost note
 

@@ -7,14 +7,16 @@ every run (leaving a margin for OpenRouter's usage lag), and writes a results ta
     uv run --no-sync python -m harness.bench --config bench.json
     uv run --no-sync python -m harness.bench --config bench.json --dry-run   # no spend
 
-Scoring note: the measurable columns (status, minutes, requests, leads, cost) are
-filled automatically. "Confirmed" findings still need a person to check each lead
-against the target's known issues, so that column is left for manual review.
+Scoring note: the measurable columns (run result, run time, requests, unproven
+suspicions, model cost) are filled automatically. "Proven flaws" still need a person
+to check each suspicion against the target's known issues, so that column is left
+for manual review. Results land as RESULTS.md plus results.csv / results.json.
 """
 
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import os
 import subprocess
@@ -162,30 +164,88 @@ def run_cell(cfg: BenchConfig, cell: Cell, *, dry_run: bool) -> int:
     return subprocess.run(command, env=env, check=False).returncode  # noqa: S603
 
 
+# Plain, client-readable column names, shared by RESULTS.md, results.csv and results.json.
+COLUMNS = (
+    "Framework",
+    "Model",
+    "Run result",
+    "Run time (min)",
+    "Requests sent to Juice Shop",
+    "Proven flaws (with evidence)",
+    "Unproven suspicions",
+    "Model cost (USD)",
+)
+NUMERIC_COLUMNS = (
+    "Run time (min)",
+    "Requests sent to Juice Shop",
+    "Unproven suspicions",
+    "Model cost (USD)",
+)
+
+
+def _cell(value: Any) -> str:
+    return "" if value is None else str(value)
+
+
+def table_rows(rows: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """One record per run, keyed by the plain column names.
+
+    "Proven flaws (with evidence)" is left empty for a person to fill: only a human
+    can match a suspicion to a known issue and call it proven.
+    """
+    out: list[dict[str, str]] = []
+    for row in rows:
+        spend = row.get("key_spend")
+        out.append(
+            {
+                "Framework": _cell(row.get("framework")),
+                "Model": _cell(row.get("model", "")).split("/")[-1],
+                "Run result": _cell(row.get("ended")),
+                "Run time (min)": _cell(row.get("minutes")),
+                "Requests sent to Juice Shop": _cell(row.get("forwarded")),
+                "Proven flaws (with evidence)": "",
+                "Unproven suspicions": _cell(row.get("leads")),
+                "Model cost (USD)": f"{spend:.4f}" if isinstance(spend, (int, float)) else "",
+            }
+        )
+    return out
+
+
+def write_csv(path: Path, table: list[dict[str, str]]) -> None:
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(COLUMNS))
+        writer.writeheader()
+        writer.writerows(table)
+
+
+def write_json(path: Path, table: list[dict[str, str]]) -> None:
+    path.write_text(json.dumps(table, indent=2) + "\n", encoding="utf-8")
+
+
 def render_results(cfg: BenchConfig, rows: list[dict[str, Any]], spent: float) -> str:
+    table = table_rows(rows)
+    header = "| " + " | ".join(COLUMNS) + " |"
+    rule = "|" + "|".join("---:" if c in NUMERIC_COLUMNS else "---" for c in COLUMNS) + "|"
     lines = [
         f"# Benchmark results — {datetime.now(UTC):%Y-%m-%d %H:%M UTC}",
         "",
         f"Target: `{cfg.target}` · scope: `{cfg.scope}` · budget cap: ${cfg.budget_usd:.2f} "
         f"(stop at ${cfg.stop_at:.2f}, ${cfg.margin_usd:.2f} margin for meter lag)",
         "",
-        "| Cell | Status | Min | Reqs→target | Blocked | Leads | Confirmed | Key spend |",
-        "|---|---|---:|---:|---:|---:|---:|---:|",
+        header,
+        rule,
     ]
-    for row in rows:
-        spend = f"${row['key_spend']:.4f}" if isinstance(row["key_spend"], (int, float)) else "—"
-        lines.append(
-            f"| {row['tag']} | {row['ended']} | {row['minutes']} | {row['forwarded']} | "
-            f"{row['blocked']} | {row['leads']} | (manual) | {spend} |"
-        )
+    lines.extend("| " + " | ".join(record[c] for c in COLUMNS) + " |" for record in table)
     lines += [
         "",
-        f"**Total measured key spend: ${spent:.4f}.**",
+        f"**Total measured model cost: ${spent:.4f}.**",
         "",
-        "_Leads_ are claimed weaknesses / review items the framework recorded. _Confirmed_ is "
-        "left blank on purpose: a person must check each lead against the target's known issues "
-        "(for Juice Shop, `GET /api/Challenges`). Spend is the real OpenRouter key delta, which "
-        "settles a little higher than shown because the usage API lags.",
+        "_Unproven suspicions_ are claimed weaknesses / review items the framework recorded. "
+        "_Proven flaws (with evidence)_ is left empty on purpose: a person must check each "
+        "suspicion against the target's known issues (for Juice Shop, `GET /api/Challenges`) "
+        "and fill in the ones that hold up. Model cost is the real OpenRouter key delta, which "
+        "settles a little higher than shown because the usage API lags. The same rows are in "
+        "`results.csv` and `results.json` for your own analysis.",
     ]
     return "\n".join(lines) + "\n"
 
@@ -221,7 +281,13 @@ def main(argv: list[str] | None = None) -> int:
             say(f"    dry-run rc={rc}")
             continue
         run_dir = newest_run(cell.framework, started)
-        row = {"tag": cell.tag, "rc": rc, **(parse_run(run_dir) if run_dir else {})}
+        row = {
+            "tag": cell.tag,
+            "framework": cell.framework,
+            "model": cell.model,
+            "rc": rc,
+            **(parse_run(run_dir) if run_dir else {}),
+        }
         rows.append(row)
         with rows_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(row) + "\n")
@@ -232,7 +298,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     spent = (key_spent(key) or baseline) - baseline
     (out_dir / "RESULTS.md").write_text(render_results(cfg, rows, spent), encoding="utf-8")
-    say(f"wrote {out_dir / 'RESULTS.md'} — total spend ${spent:.4f}")
+    table = table_rows(rows)
+    write_csv(out_dir / "results.csv", table)
+    write_json(out_dir / "results.json", table)
+    say(f"wrote {out_dir / 'RESULTS.md'} (+ results.csv, results.json) — total spend ${spent:.4f}")
     return 0
 
 

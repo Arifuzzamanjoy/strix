@@ -74,9 +74,7 @@ def test_leads_counts_sarif_and_facts(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     (run / "cairn-project.json").write_text(
-        json.dumps(
-            {"facts": [{"id": "origin"}, {"id": "goal"}, {"id": "f001"}, {"id": "f002"}]}
-        ),
+        json.dumps({"facts": [{"id": "origin"}, {"id": "goal"}, {"id": "f001"}, {"id": "f002"}]}),
         encoding="utf-8",
     )
     # 1 non-negative SARIF item + 2 real facts (origin/goal excluded) == 3.
@@ -109,11 +107,12 @@ def test_parse_run_reads_metrics(tmp_path: Path) -> None:
     assert row["key_spend"] == 0.006
 
 
-def test_render_results_table(tmp_path: Path) -> None:
-    cfg = bench.load_config(write_config(tmp_path))
-    rows = [
+def sample_rows() -> list[dict[str, object]]:
+    return [
         {
             "tag": "cairn-deepseek-v4.1-flash-r1",
+            "framework": "cairn",
+            "model": "openrouter/deepseek/deepseek-v4.1-flash",
             "ended": "finished",
             "minutes": 2.3,
             "forwarded": 97,
@@ -122,8 +121,39 @@ def test_render_results_table(tmp_path: Path) -> None:
             "key_spend": 0.006,
         }
     ]
-    table = bench.render_results(cfg, rows, 0.006)
-    assert "cairn-deepseek-v4.1-flash-r1" in table
+
+
+def test_render_results_table(tmp_path: Path) -> None:
+    cfg = bench.load_config(write_config(tmp_path))
+    table = bench.render_results(cfg, sample_rows(), 0.006)
+    # Plain, client-readable headers.
+    assert "| Framework | Model | Run result |" in table
+    assert "Proven flaws (with evidence)" in table
+    assert "Unproven suspicions" in table
+    # Framework and model are split into their own columns.
+    assert "| cairn | deepseek-v4.1-flash | finished |" in table
     assert "| 97 |" in table
-    assert "(manual)" in table  # confirmed left for human review
-    assert "Total measured key spend: $0.0060" in table
+    assert "Total measured model cost: $0.0060" in table
+
+
+def test_table_rows_and_exports(tmp_path: Path) -> None:
+    table = bench.table_rows(sample_rows())
+    assert list(table[0]) == list(bench.COLUMNS)
+    row = table[0]
+    assert row["Framework"] == "cairn"
+    assert row["Model"] == "deepseek-v4.1-flash"  # provider prefix dropped
+    assert row["Requests sent to Juice Shop"] == "97"
+    assert row["Unproven suspicions"] == "11"
+    assert row["Model cost (USD)"] == "0.0060"
+    assert row["Proven flaws (with evidence)"] == ""  # left for human review
+
+    csv_path = tmp_path / "results.csv"
+    bench.write_csv(csv_path, table)
+    header, first = csv_path.read_text(encoding="utf-8").splitlines()[:2]
+    assert header == ",".join(bench.COLUMNS)  # no column name contains a comma
+    assert "deepseek-v4.1-flash" in first
+
+    json_path = tmp_path / "results.json"
+    bench.write_json(json_path, table)
+    loaded = json.loads(json_path.read_text(encoding="utf-8"))
+    assert loaded == table
