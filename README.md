@@ -75,6 +75,8 @@ Strix are autonomous AI penetration testing agents that act just like real hacke
 
 This fork adds a runner that keeps Strix or Cairn inside an approved scope, testing window and hour cap, behind a network fence. Set it up with `bash setup.sh`, then follow [harness/README.md](harness/README.md).
 
+To compare frameworks and models on a local target in a few commands, see the reproducible benchmark in [BENCHMARK.md](BENCHMARK.md).
+
 ## 🚀 Quick Start
 
 **Prerequisites:**

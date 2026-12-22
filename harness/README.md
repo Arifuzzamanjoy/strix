@@ -110,6 +110,23 @@ across runs (interpretation). Each finding cell notes whether the gateway saw a
 request to that endpoint in that run. A run that was cut short or reached nothing is
 marked partial, and so is the whole comparison.
 
+### Benchmark a grid of frameworks and models
+
+To run many framework×model cells against one local target under identical caps and get
+a results table, use the benchmark. It walks a grid from a config file, checks the key's
+real spend before each run (holding back a margin for the usage-meter lag), and writes
+`pentest_runs/benchmark-<timestamp>/RESULTS.md`.
+
+```bash
+cp bench.example.json bench.json
+cp scope-bench.example.json scope-bench.json
+make bench-dry                        # check limits only, no spend
+make bench                            # run the grid
+```
+
+The full end-to-end quickstart (prerequisites, clone, key, target, worker image) is in
+[../BENCHMARK.md](../BENCHMARK.md).
+
 ### Passive discovery
 
 ```bash

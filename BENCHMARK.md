@@ -1,0 +1,134 @@
+# Benchmark: Strix vs Cairn across models
+
+This reproduces the framework/model comparison from a fresh machine in a few commands.
+It runs each framework and model against a local, deliberately-vulnerable target
+(OWASP Juice Shop) behind the harness fence, under identical caps, and writes a results
+table. Everything runs locally; the only outbound calls are to your chosen LLM via
+OpenRouter.
+
+> The harness itself (fence, scope, gateway, adapters) is documented in
+> [`harness/README.md`](harness/README.md). This page is the end-to-end quickstart.
+
+## 1. Prerequisites
+
+- **OS:** Linux with a Docker daemon you control as root (v28+). A real VM, not a
+  container — the fence needs Docker's bridge networking with iptables. See the
+  "Rented hosts" section of `harness/README.md`.
+- **Docker** running, plus the ability to pull images.
+- **Python 3.12+** and **[uv](https://docs.astral.sh/uv/)** on `PATH`.
+- **Disk/RAM:** ~2 GB free RAM per run (the sandbox default); ~10 GB disk for Strix.
+  Cairn's official worker image is ~7 GB (≈35 GB while unpacking); the **slim worker
+  image** below is ~0.5 GB and enough for the benchmark.
+- An **OpenRouter API key** with a little credit (the two cheap default models cost a
+  few cents per Cairn run; Strix runs cost more — see the cost note at the end).
+
+## 2. Clone and install
+
+```bash
+git clone https://github.com/Arifuzzamanjoy/strix.git
+cd strix
+uv sync                       # install Python deps
+```
+
+## 3. Configure the key (never commit it)
+
+```bash
+cp example.env .env           # then edit .env
+# .env must contain:
+#   STRIX_LLM=openrouter/deepseek/deepseek-v4.1-flash
+#   LLM_API_KEY=<your OpenRouter key>
+```
+
+`.env` is git-ignored. The key is read only from `.env` (or the shell); it is never
+printed or committed.
+
+## 4. Build the target and the Cairn worker
+
+Start the local target (deliberately vulnerable — run only on a trusted, non-exposed host):
+
+```bash
+make juice-shop               # or: bash scripts/juice-shop.sh
+```
+
+Cairn is a separate AGPL project and is not bundled. Fetch its source and either pull
+its official worker image or build the slim one used for the benchmark:
+
+```bash
+bash setup.sh --with-cairn    # fetches Cairn source (+ its 7 GB worker image)
+```
+
+To use the **slim worker image** instead of the 7 GB one, build it once and point the
+benchmark config's `cairn_image` at it (a minimal node + `pi` image is enough):
+
+```bash
+# example: a ~0.5 GB image with the pi CLI the Cairn worker runs
+docker build -t cairn-worker-lite:pi -f containers/cairn-worker-lite.Dockerfile .
+# then set "cairn_image": "cairn-worker-lite:pi" in bench.json
+```
+
+Confirm the fence holds before any real run:
+
+```bash
+uv run --no-sync python -m harness verify-fence
+```
+
+## 5. Configure the benchmark
+
+```bash
+cp bench.example.json bench.json
+cp scope-bench.example.json scope-bench.json
+```
+
+`bench.json` lists what to run:
+
+| Key | Meaning |
+|---|---|
+| `target` | URL of the target (the lab host, e.g. `http://juice.test:3001`) |
+| `scope` | scope file with the caps (budget, time, requests) applied to every run |
+| `frameworks` | `["cairn", "strix"]` — run in this order (cheapest first) |
+| `models` | OpenRouter model ids, e.g. `openrouter/deepseek/deepseek-v4.1-flash` |
+| `repeats` | how many times to run each framework×model cell |
+| `cairn_image` | Docker image for the Cairn worker (slim image id) |
+| `budget_usd` | hard spend ceiling across all runs |
+| `margin_usd` | held back from the budget to absorb OpenRouter's usage-meter lag |
+
+`scope-bench.json` holds the per-run caps (`max_budget_usd`, `max_hours_per_run`,
+`max_requests`, `memory`, …) and maps the lab host to the local target via
+`lab_upstreams`.
+
+## 6. Run
+
+```bash
+make bench-dry                # checks limits only, no runs, no spend
+make bench                    # runs the grid
+```
+
+Before each run the benchmark reads the OpenRouter key's real spend and stops if it has
+reached `budget_usd - margin_usd`, so it never blows the budget even though the usage
+meter lags.
+
+## 7. Results
+
+Each cell writes a normal run folder under `pentest_runs/<timestamp>-<framework>-<id>/`
+(`penetration_test_report.md`, `vulnerabilities.json`/`findings.sarif`, `result.json`,
+`report.pdf`, and for Cairn the copied-out worker write-up under `cairn-container/`).
+
+The benchmark itself writes `pentest_runs/benchmark-<timestamp>/`:
+
+- `rows.jsonl` — one machine-readable row per run.
+- `RESULTS.md` — a table: status, minutes, requests to the target, blocked, **leads**,
+  confirmed, cost.
+
+**Scoring.** The measurable columns are automatic. **Leads** is a coarse auto-count
+(Strix SARIF items not marked "ruled out / no issue", plus Cairn's recorded facts) — the
+detailed findings live in each run's report, and Cairn's richest output is prose in its
+`report.md`, not the fact count. **Confirmed** is left for a person to fill by checking
+each lead against the target's known issues; for Juice Shop that reference list is
+`GET http://<target>/api/Challenges` (107 items).
+
+## Cost note
+
+Spend depends entirely on the models. The default DeepSeek/Qwen models cost ~$0.006–0.01
+per Cairn run and ~$0.05–0.15 per Strix run (Strix does more, and runs a small DeepSeek
+approval judge on top). Expensive models (e.g. GLM-5.3) cost much more and can hit the
+per-run budget cap. Keep `budget_usd` conservative and watch `RESULTS.md`.
