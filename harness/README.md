@@ -158,8 +158,8 @@ its author asks for a commercial licence for commercial use. It is not part of t
 repository. `bash setup.sh --with-cairn` fetches a fixed commit and its worker image
 (7 GB download, about 35 GB of disk while unpacking).
 
-**Status:** the adapter is written against that commit but has not been run yet. Test it
-on a local app first.
+**Status:** the adapter runs against that commit. It has been tested locally against
+OWASP Juice Shop; test it on a local app of your own before pointing it at a real target.
 
 Its agents call the model from inside the container, so the gateway offers them one
 extra route to OpenRouter chat completions and adds the key there. The agent never
