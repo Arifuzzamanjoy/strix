@@ -101,6 +101,8 @@ schema.graphql
 
 # Guarded runner
 /scope.json
+/scope-bench.json
+/bench.json
 /pentest_runs/
 /.pentest-state/
 /.cairn/

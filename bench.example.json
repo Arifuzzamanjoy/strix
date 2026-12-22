@@ -1,0 +1,13 @@
+{
+  "target": "http://juice.test:3001",
+  "scope": "scope-bench.json",
+  "frameworks": ["cairn", "strix"],
+  "models": [
+    "openrouter/deepseek/deepseek-v4.1-flash",
+    "openrouter/qwen/qwen4-35b-a3b"
+  ],
+  "repeats": 1,
+  "cairn_image": "cairn-worker-lite:pi",
+  "budget_usd": 1.0,
+  "margin_usd": 0.2
+}

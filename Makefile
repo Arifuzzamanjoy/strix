@@ -1,4 +1,4 @@
-.PHONY: help install dev-install format lint format-check lint-check type-check security check-all clean pre-commit setup-dev dev viewer wheel tui-build tui-test tui-lint
+.PHONY: help install dev-install format lint format-check lint-check type-check security check-all clean pre-commit setup-dev dev viewer wheel tui-build tui-test tui-lint bench bench-dry juice-shop
 
 TUI_BINARY := build/sidecar/strix-tui$(if $(filter Windows_NT,$(OS)),.exe)
 
@@ -25,6 +25,17 @@ help:
 	@echo "  tui-build     - Build the Bubble Tea TUI"
 	@echo "  tui-test      - Test the Bubble Tea TUI"
 	@echo "  tui-lint      - Vet and format-check the Bubble Tea TUI"
+
+BENCH_CONFIG ?= bench.json
+
+juice-shop:
+	bash scripts/juice-shop.sh
+
+bench-dry:
+	uv run --no-sync python -m harness.bench --config $(BENCH_CONFIG) --dry-run
+
+bench:
+	uv run --no-sync python -m harness.bench --config $(BENCH_CONFIG)
 
 install:
 	uv sync --no-dev
