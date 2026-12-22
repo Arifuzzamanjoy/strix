@@ -35,6 +35,11 @@ if TYPE_CHECKING:
 CAIRN_IMAGE = "ghcr.io/oritera/cairn-worker-container:latest"
 CONTAINER_PREFIX = "cairn-dispatch-"
 CA_PATH = "/tmp/gateway-ca.crt"  # noqa: S108
+# The worker writes its detailed report inside the container, which the fence removes
+# before collect() runs. These are copied out first so more than the summary survives.
+SAVED_DIR = "cairn-container"
+SAVED_PATHS = ("/home/kali/evidence", "/home/kali/workspace")
+WRITE_UP_LIMIT = 200_000
 
 
 class Cairn(Framework):
@@ -50,6 +55,8 @@ class Cairn(Framework):
         self._dispatcher: subprocess.Popen[bytes] | None = None
         self._api = ""
         self._project: dict[str, Any] = {}
+        self._container: Any = None
+        self._run_dir: Path | None = None
 
     def problems(self) -> list[str]:
         problems = []
@@ -69,6 +76,7 @@ class Cairn(Framework):
         return problems
 
     def start(self, run: RunContext) -> None:
+        self._run_dir = run.run_dir
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
@@ -134,6 +142,7 @@ class Cairn(Framework):
             source.remove()
         container.put_archive("/tmp", _renamed(data, Path(CA_PATH).name))  # noqa: S108
         container.start()
+        self._container = container
 
     def _dispatch_config(self, run: RunContext) -> dict[str, Any]:
         worker: dict[str, Any] = {
@@ -198,6 +207,9 @@ class Cairn(Framework):
         if self._project:
             self._refresh()
         super().stop()
+        # The fence removes this container next, so copy the write-up out while it exists.
+        if self._container is not None and self._run_dir is not None:
+            _save_output(self._container, self._run_dir / SAVED_DIR)
 
     def collect(self, run: RunContext) -> Outcome:
         if not self._project:
@@ -207,10 +219,43 @@ class Cairn(Framework):
         )
         facts = [f for f in self._project["facts"] if f["id"] not in ("origin", "goal")]
         listed = "\n".join(f"- {fact['id']}: {fact['description']}" for fact in facts)
+        write_up = _write_up(run.run_dir / SAVED_DIR)
+        analysis = "\n\n".join(part for part in (listed, write_up) if part)
+        note = f"Cairn recorded {len(facts)} facts. It does not rate severity, so a person must."
+        if write_up:
+            note += f" Its full write-up was copied to {SAVED_DIR}/."
         return Outcome(
-            summary={"technical_analysis": listed} if facts else {},
-            note=f"Cairn recorded {len(facts)} facts. It does not rate severity, so a person must.",
+            summary={"technical_analysis": analysis} if analysis else {},
+            note=note,
         )
+
+
+def _save_output(container: Any, destination: Path) -> None:
+    """Copy the worker's output out of the container, best effort, one path at a time."""
+    for path in SAVED_PATHS:
+        try:
+            archive, _ = container.get_archive(path)
+            data = b"".join(archive)
+        except (errors.APIError, OSError):
+            continue
+        try:
+            with tarfile.open(fileobj=io.BytesIO(data)) as source:
+                destination.mkdir(parents=True, exist_ok=True)
+                source.extractall(destination, filter="data")
+        except (tarfile.TarError, OSError):
+            continue
+
+
+def _write_up(destination: Path) -> str:
+    """The worker's own report, if it wrote one, capped so the PDF stays reasonable."""
+    if not destination.is_dir():
+        return ""
+    for report in sorted(destination.rglob("*")):
+        if report.is_file() and report.name.lower() == "report.md":
+            text = report.read_text(encoding="utf-8", errors="replace").strip()
+            if text:
+                return text[:WRITE_UP_LIMIT]
+    return ""
 
 
 def _renamed(archive: bytes, name: str) -> bytes:
