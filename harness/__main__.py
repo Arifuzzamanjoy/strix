@@ -137,8 +137,19 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 1 if found else 0
 
 
+def apply_budget_cap(scope: Scope, max_budget: float | None) -> Scope:
+    """Lower the per-run model budget to ``max_budget`` when that is the tighter limit.
+
+    The benchmark passes the budget its grid has left, so a single run can never spend
+    more than the grid can still afford, however much the scope file alone would allow.
+    """
+    if max_budget is None:
+        return scope
+    return replace(scope, max_budget_usd=min(scope.max_budget_usd, max_budget))
+
+
 def cmd_run(args: argparse.Namespace) -> int:
-    scope = load_scope(args.scope)
+    scope = apply_budget_cap(load_scope(args.scope), args.max_budget)
     targets = [scope.check_target(url) for url in args.target]
     framework = FRAMEWORKS[args.framework]()
     ledger = HourLedger(STATE_DIR, scope.engagement)
@@ -355,6 +366,12 @@ def parser() -> argparse.ArgumentParser:
         if name == "run":
             command.add_argument("--target", action="append", required=True, metavar="URL")
             command.add_argument("--dry-run", action="store_true", help="check limits and exit")
+            command.add_argument(
+                "--max-budget",
+                type=float,
+                metavar="USD",
+                help="cap the per-run model budget below the scope's value",
+            )
     return root
 
 

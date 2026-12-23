@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -194,3 +195,79 @@ def test_table_rows_and_exports(tmp_path: Path) -> None:
     bench.write_json(json_path, table)
     loaded = json.loads(json_path.read_text(encoding="utf-8"))
     assert loaded == table
+
+
+def test_cell_budget_caps_at_remaining_and_then_stops(tmp_path: Path) -> None:
+    cfg = bench.load_config(
+        write_config(tmp_path, budget_usd=0.20, margin_usd=0.04, min_cell_usd=0.02)
+    )
+    assert cfg.stop_at == pytest.approx(0.16)
+    assert cfg.cell_budget(0.0, 0.10) == pytest.approx(0.10)  # capped by the per-run cap
+    assert cfg.cell_budget(0.10, 0.10) == pytest.approx(0.06)  # capped by what the grid has left
+    assert cfg.cell_budget(0.15, 0.10) is None  # too little left -> stop the grid
+    assert cfg.cell_budget(0.20, 0.10) is None
+
+
+def test_scope_budget_reads_file_else_default(tmp_path: Path) -> None:
+    good = tmp_path / "scope.json"
+    good.write_text(json.dumps({"max_budget_usd": 0.15}), encoding="utf-8")
+    assert bench.scope_budget(str(good)) == pytest.approx(0.15)
+    assert bench.scope_budget(str(tmp_path / "missing.json")) == bench.DEFAULT_SCOPE_BUDGET
+
+
+def test_run_cell_forwards_max_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, list[str]] = {}
+
+    def fake_run(command: list[str], **_: Any) -> SimpleNamespace:
+        captured["command"] = command
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(bench.subprocess, "run", fake_run)
+    cfg = bench.load_config(write_config(tmp_path))
+    bench.run_cell(cfg, bench.Cell("strix", "openrouter/x", 1), dry_run=False, max_budget=0.07)
+    command = captured["command"]
+    assert command[command.index("--max-budget") + 1] == "0.070000"
+    bench.run_cell(cfg, bench.Cell("strix", "openrouter/x", 1), dry_run=False)
+    assert "--max-budget" not in captured["command"]  # absent when no cap is given
+
+
+def test_grid_total_stays_within_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mock run, no real spend: even worst-case cells never push the total over budget."""
+    (tmp_path / "scope-bench.json").write_text(
+        json.dumps({"max_budget_usd": 0.10}), encoding="utf-8"
+    )
+    cfg_path = write_config(
+        tmp_path,
+        budget_usd=0.20,
+        margin_usd=0.04,  # stop_at 0.16
+        min_cell_usd=0.02,
+        frameworks=["strix"],
+        models=["openrouter/a", "openrouter/b", "openrouter/c"],  # 3 cells
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(bench, "RUNS_DIR", tmp_path / "runs")
+    monkeypatch.setattr(bench, "model_settings", lambda: ("openrouter/a", "key", None))
+    monkeypatch.setattr(bench, "newest_run", lambda *_a, **_k: None)
+
+    state = {"spent": 0.0}
+    budgets: list[float] = []
+    monkeypatch.setattr(bench, "key_spent", lambda _key: state["spent"])
+
+    def fake_run_cell(
+        _cfg: bench.BenchConfig,
+        _cell: bench.Cell,
+        *,
+        dry_run: bool,  # noqa: ARG001  (kwarg name must match run_cell)
+        max_budget: float | None = None,
+    ) -> int:
+        assert max_budget is not None
+        budgets.append(max_budget)
+        state["spent"] += max_budget  # worst case: the cell spends its whole budget
+        return 0
+
+    monkeypatch.setattr(bench, "run_cell", fake_run_cell)
+
+    assert bench.main(["--config", str(cfg_path)]) == 0
+    # Cell 1 gets the per-run cap; cell 2 is trimmed to what is left; then the grid stops.
+    assert budgets == [pytest.approx(0.10), pytest.approx(0.06)]
+    assert state["spent"] <= 0.20  # the old bug let 3 x 0.10 = 0.30 through

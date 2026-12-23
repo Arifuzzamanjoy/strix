@@ -17,6 +17,7 @@ from harness.frameworks import FRAMEWORKS, Framework
 from harness.frameworks.base import Outcome
 from harness.frameworks.cairn import Cairn
 from harness.report import verdict, write_reports
+from harness.scope import load_scope
 
 
 if TYPE_CHECKING:
@@ -80,6 +81,30 @@ def test_cairn_config_stays_inside_the_fence(monkeypatch: pytest.MonkeyPatch) ->
 def test_both_frameworks_are_registered() -> None:
     assert {"strix", "cairn"} <= set(FRAMEWORKS)
     assert all(issubclass(item, Framework) for item in FRAMEWORKS.values())
+
+
+def _scope(tmp_path: Path, budget: float) -> Any:
+    path = tmp_path / "scope.json"
+    path.write_text(
+        json.dumps(
+            {
+                "engagement": "demo",
+                "domains": ["example.com"],
+                "valid_until": "2026-12-31",
+                "window": {"start": "00:00", "end": "23:59", "timezone": "UTC"},
+                "max_budget_usd": budget,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return load_scope(path)
+
+
+def test_max_budget_override_only_lowers_the_scope_budget(tmp_path: Path) -> None:
+    scope = _scope(tmp_path, 0.15)
+    assert runner.apply_budget_cap(scope, None) is scope
+    assert runner.apply_budget_cap(scope, 0.05).max_budget_usd == 0.05  # tighter wins
+    assert runner.apply_budget_cap(scope, 0.9).max_budget_usd == 0.15  # never raises it
 
 
 def test_verdict_never_calls_an_empty_run_tested() -> None:

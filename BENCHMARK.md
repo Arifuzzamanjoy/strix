@@ -94,6 +94,7 @@ cp scope-bench.example.json scope-bench.json
 | `cairn_image` | Docker image for the Cairn worker (slim image id) |
 | `budget_usd` | hard spend ceiling across all runs |
 | `margin_usd` | held back from the budget to absorb OpenRouter's usage-meter lag |
+| `min_cell_usd` | smallest budget worth starting a cell with; below it the grid stops (default `0.02`) |
 
 `scope-bench.json` holds the per-run caps (`max_budget_usd`, `max_hours_per_run`,
 `max_requests`, `memory`, …) and maps the lab host to the local target via
@@ -106,9 +107,12 @@ make bench-dry                # checks limits only, no runs, no spend
 make bench                    # runs the grid
 ```
 
-Before each run the benchmark reads the OpenRouter key's real spend and stops if it has
-reached `budget_usd - margin_usd`, so it never blows the budget even though the usage
-meter lags.
+Before each run the benchmark reads the OpenRouter key's real spend and caps that run's
+model budget at whatever the grid has left (`budget_usd - margin_usd - spent`), never
+above the scope's own `max_budget_usd`. So a single run can't spend more than the grid
+can still afford, and once too little is left it stops rather than starting another cell.
+The total stays within `budget_usd` even though the usage meter lags, give or take one
+model call's worth from the last run's own soft cap.
 
 ## 7. Results
 

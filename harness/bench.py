@@ -3,6 +3,8 @@
 One config file lists the frameworks, models, caps and target; this walks the grid,
 runs each cell through the normal guarded runner, checks the key's real spend before
 every run (leaving a margin for OpenRouter's usage lag), and writes a results table.
+Each cell's own model budget is capped at whatever the grid budget has left, so the
+total cannot run past ``budget_usd`` by starting one more full-budget cell.
 
     uv run --no-sync python -m harness.bench --config bench.json
     uv run --no-sync python -m harness.bench --config bench.json --dry-run   # no spend
@@ -51,6 +53,7 @@ class BenchConfig:
     cairn_image: str | None = None
     budget_usd: float = 1.0
     margin_usd: float = 0.2
+    min_cell_usd: float = 0.02
     mock: bool = False
     out: str = ""
 
@@ -59,8 +62,31 @@ class BenchConfig:
         """Spend ceiling the runner refuses to cross, margin held back for meter lag."""
         return max(0.0, self.budget_usd - self.margin_usd)
 
+    def cell_budget(self, spent: float, scope_cap: float) -> float | None:
+        """Model budget for the next cell, or None when the grid should stop.
+
+        Capping a cell at the budget still unspent, not just its own per-run cap, keeps
+        the grid total within the ceiling: a between-cell check on its own let one more
+        full-budget cell start and overshoot (the bug this closes). A cell can still
+        exceed its soft cap by at most one model call, so the whole grid by at most that.
+        """
+        remaining = self.stop_at - spent
+        if remaining < self.min_cell_usd:
+            return None
+        return min(scope_cap, remaining)
+
 
 REQUIRED = ("target", "scope", "frameworks", "models")
+DEFAULT_SCOPE_BUDGET = 1.0  # matches Scope.max_budget_usd's own default
+
+
+def scope_budget(scope: str) -> float:
+    """The per-run model cap from the scope file (its default when the file lacks one)."""
+    try:
+        raw = json.loads(Path(scope).read_text(encoding="utf-8"))
+        return float(raw["max_budget_usd"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return DEFAULT_SCOPE_BUDGET
 
 
 def load_config(path: Path) -> BenchConfig:
@@ -152,7 +178,9 @@ def newest_run(framework: str, after: datetime) -> Path | None:
     return max(candidates, key=lambda p: p.stat().st_mtime, default=None)
 
 
-def run_cell(cfg: BenchConfig, cell: Cell, *, dry_run: bool) -> int:
+def run_cell(
+    cfg: BenchConfig, cell: Cell, *, dry_run: bool, max_budget: float | None = None
+) -> int:
     env = dict(os.environ)
     env["STRIX_LLM"] = cell.model
     if cell.framework == "cairn" and cfg.cairn_image:
@@ -171,6 +199,8 @@ def run_cell(cfg: BenchConfig, cell: Cell, *, dry_run: bool) -> int:
         "--target",
         cfg.target,
     ]
+    if max_budget is not None:
+        command += ["--max-budget", f"{max_budget:.6f}"]
     if dry_run:
         command.append("--dry-run")
     return subprocess.run(command, env=env, check=False).returncode  # noqa: S603
@@ -285,19 +315,25 @@ def main(argv: list[str] | None = None) -> int:
         say("warning: could not read the key's spend; relying on the per-run gateway cap only")
     say(f"benchmark: {len(grid)} cells -> {out_dir}")
 
+    scope_cap = scope_budget(cfg.scope)
     rows: list[dict[str, Any]] = []
     spent = 0.0
     for cell in grid:
+        budget: float | None = None
         if live and baseline is not None:
             now = key_spent(key)
             if now is not None:  # keep the last good reading across a transient API blip
                 spent = now - baseline
-            if spent >= cfg.stop_at:
-                say(f"stop: spent ${spent:.4f} reached the ${cfg.stop_at:.2f} ceiling")
+            budget = cfg.cell_budget(spent, scope_cap)
+            if budget is None:
+                say(
+                    f"stop: ${spent:.4f} spent leaves under ${cfg.min_cell_usd:.2f} of the "
+                    f"${cfg.budget_usd:.2f} budget"
+                )
                 break
         say(f">>> {cell.tag}")
         started = datetime.now(UTC)
-        rc = run_cell(cfg, cell, dry_run=args.dry_run)
+        rc = run_cell(cfg, cell, dry_run=args.dry_run, max_budget=budget)
         if args.dry_run:
             say(f"    dry-run rc={rc}")
             continue
@@ -321,12 +357,19 @@ def main(argv: list[str] | None = None) -> int:
         spent = final - baseline
     if spent <= 0:  # usage API unavailable: fall back to the per-run measured costs
         spent = rows_spend(rows)
+    write_outputs(cfg, rows, spent, out_dir)
+    return 0
+
+
+def write_outputs(
+    cfg: BenchConfig, rows: list[dict[str, Any]], spent: float, out_dir: Path
+) -> None:
+    """Write RESULTS.md plus the matching results.csv / results.json."""
     (out_dir / "RESULTS.md").write_text(render_results(cfg, rows, spent), encoding="utf-8")
     table = table_rows(rows)
     write_csv(out_dir / "results.csv", table)
     write_json(out_dir / "results.json", table)
     say(f"wrote {out_dir / 'RESULTS.md'} (+ results.csv, results.json) — total spend ${spent:.4f}")
-    return 0
 
 
 if __name__ == "__main__":
