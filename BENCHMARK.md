@@ -57,6 +57,9 @@ its official worker image or build the slim one used for the benchmark:
 bash setup.sh --with-cairn    # fetches Cairn source (+ its 7 GB worker image)
 ```
 
+If Cairn's source is already on the machine, skip the download and point the runner at
+it with `export CAIRN_DIR=/path/to/.cairn` (the directory that contains `cairn/`).
+
 To use the **slim worker image** instead of the 7 GB one, build it once and point the
 benchmark config's `cairn_image` at it (a minimal node + `pi` image is enough):
 
@@ -111,7 +114,9 @@ meter lags.
 
 Each cell writes a normal run folder under `pentest_runs/<timestamp>-<framework>-<id>/`
 (`penetration_test_report.md`, `vulnerabilities.json`/`findings.sarif`, `result.json`,
-`report.pdf`, and for Cairn the copied-out worker write-up under `cairn-container/`).
+`report.pdf`). For Cairn, the worker's own write-up and raw evidence files are copied out
+of the container into `cairn-container/` before it is torn down (both the default output
+dirs and any path the worker names in its findings, e.g. a report it left under `/tmp`).
 
 The benchmark itself writes `pentest_runs/benchmark-<timestamp>/`:
 
@@ -124,11 +129,13 @@ The table columns are: **Framework**, **Model**, **Run result**, **Run time (min
 **Model cost (USD)**.
 
 **Scoring.** Every column except one is automatic. **Unproven suspicions** is a coarse
-auto-count (Strix SARIF items not marked "ruled out / no issue", plus Cairn's recorded
-facts) — the detailed findings live in each run's report, and Cairn's richest output is
-prose in its `report.md`, not the fact count. **Proven flaws (with evidence)** is left
-empty for a person to fill by checking each suspicion against the target's known issues;
-for Juice Shop that reference list is `GET http://<target>/api/Challenges` (107 items).
+auto-count: for Strix, SARIF items not marked "ruled out / no issue"; for Cairn, the
+findings it enumerates in its facts (it tends to record one summary fact listing
+"(1) … (N)", so the count follows that, not the number of facts). The detailed findings
+live in each run's report — for Cairn, in the write-up copied to `cairn-container/`.
+**Proven flaws (with evidence)** is left empty for a person to fill by checking each
+suspicion against the target's known issues; for Juice Shop that reference list is
+`GET http://<target>/api/Challenges` (107 items).
 
 ## Cost note
 

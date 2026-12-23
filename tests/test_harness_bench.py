@@ -81,6 +81,43 @@ def test_leads_counts_sarif_and_facts(tmp_path: Path) -> None:
     assert bench.leads_for(run) == 3
 
 
+def test_leads_counts_cairn_enumerated_findings(tmp_path: Path) -> None:
+    # Cairn records one summary fact that enumerates its findings as "(1) ... (N)";
+    # the count must follow the enumeration, not the single fact.
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "cairn-project.json").write_text(
+        json.dumps(
+            {
+                "facts": [
+                    {"id": "origin"},
+                    {"id": "goal"},
+                    {
+                        "id": "f001",
+                        "description": (
+                            "Confirmed weaknesses: (1) SQL injection; (2) directory listing; "
+                            "(3) OAuth clientId leak (1005-abc not a count); (4) weak MD5."
+                        ),
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Four enumerated findings, despite only one fact and a non-count "(1005-abc...)".
+    assert bench.leads_for(run) == 4
+
+
+def test_rows_spend_sums_measured_costs_ignoring_missing() -> None:
+    rows = [
+        {"key_spend": 0.05},
+        {"key_spend": 0.1},
+        {"rc": 1},  # a cell that produced no run dir has no key_spend
+        {"key_spend": None},
+    ]
+    assert bench.rows_spend(rows) == pytest.approx(0.15)
+
+
 def test_parse_run_reads_metrics(tmp_path: Path) -> None:
     run = tmp_path / "20260101-000000-cairn-abcd"
     run.mkdir()

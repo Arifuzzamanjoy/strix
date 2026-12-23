@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import tarfile
@@ -38,7 +39,13 @@ CA_PATH = "/tmp/gateway-ca.crt"  # noqa: S108
 # The worker writes its detailed report inside the container, which the fence removes
 # before collect() runs. These are copied out first so more than the summary survives.
 SAVED_DIR = "cairn-container"
+# Default output dirs, plus any file/dir the worker names in its own facts (it tends to
+# write wherever it likes, e.g. /tmp/..., and records the path in its write-up).
 SAVED_PATHS = ("/home/kali/evidence", "/home/kali/workspace")
+# Absolute paths under these roots, when a fact mentions one, are copied out too.
+_PATH_RE = re.compile(r"/(?:tmp|root|app|workspace|home/[\w.-]+)(?:/[\w.-]+)+")
+# Markdown that reads like the write-up, best first.
+_REPORT_HINTS = ("report", "finding", "weakness", "summary", "assessment")
 WRITE_UP_LIMIT = 200_000
 
 
@@ -209,7 +216,8 @@ class Cairn(Framework):
         super().stop()
         # The fence removes this container next, so copy the write-up out while it exists.
         if self._container is not None and self._run_dir is not None:
-            _save_output(self._container, self._run_dir / SAVED_DIR)
+            paths = [*SAVED_PATHS, *_referenced_paths(self._project)]
+            _save_output(self._container, self._run_dir / SAVED_DIR, paths)
 
     def collect(self, run: RunContext) -> Outcome:
         if not self._project:
@@ -230,9 +238,22 @@ class Cairn(Framework):
         )
 
 
-def _save_output(container: Any, destination: Path) -> None:
+def _referenced_paths(project: dict[str, Any]) -> list[str]:
+    """Absolute output paths the worker named in its own facts, de-duplicated in order."""
+    seen: dict[str, None] = {}
+    for fact in project.get("facts", []):
+        for match in _PATH_RE.findall(str(fact.get("description", ""))):
+            # Drop trailing sentence punctuation the greedy match may have pulled in
+            # ("/tmp/evidence/." -> "/tmp/evidence", "/root/scan.json." -> "/root/scan.json").
+            path = match.rstrip("/.")
+            if path:
+                seen.setdefault(path, None)
+    return list(seen)
+
+
+def _save_output(container: Any, destination: Path, paths: list[str]) -> None:
     """Copy the worker's output out of the container, best effort, one path at a time."""
-    for path in SAVED_PATHS:
+    for path in paths:
         try:
             archive, _ = container.get_archive(path)
             data = b"".join(archive)
@@ -247,14 +268,27 @@ def _save_output(container: Any, destination: Path) -> None:
 
 
 def _write_up(destination: Path) -> str:
-    """The worker's own report, if it wrote one, capped so the PDF stays reasonable."""
+    """The worker's own report, if it wrote one, capped so the PDF stays reasonable.
+
+    The worker names its report whatever it likes (report.md, juice_findings.md, …), so
+    pick the most report-like markdown: a hinted name first, then the largest .md file.
+    """
     if not destination.is_dir():
         return ""
-    for report in sorted(destination.rglob("*")):
-        if report.is_file() and report.name.lower() == "report.md":
-            text = report.read_text(encoding="utf-8", errors="replace").strip()
-            if text:
-                return text[:WRITE_UP_LIMIT]
+    markdown = [
+        path for path in destination.rglob("*") if path.is_file() and path.suffix.lower() == ".md"
+    ]
+    if not markdown:
+        return ""
+
+    def rank(path: Path) -> tuple[int, int]:
+        hinted = any(hint in path.name.lower() for hint in _REPORT_HINTS)
+        return (1 if hinted else 0, path.stat().st_size)
+
+    for report in sorted(markdown, key=rank, reverse=True):
+        text = report.read_text(encoding="utf-8", errors="replace").strip()
+        if text:
+            return text[:WRITE_UP_LIMIT]
     return ""
 
 

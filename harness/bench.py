@@ -19,6 +19,7 @@ import argparse
 import csv
 import json
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -109,7 +110,13 @@ def leads_for(run_dir: Path) -> int:
             facts = json.loads(project.read_text(encoding="utf-8")).get("facts", [])
         except (OSError, ValueError):
             facts = []
-        total += sum(1 for f in facts if f.get("id") not in ("origin", "goal"))
+        for fact in facts:
+            if fact.get("id") in ("origin", "goal"):
+                continue
+            # Cairn usually records a single summary fact that enumerates its findings as
+            # "(1) ... (2) ...", so count those markers; a fact with none is one finding.
+            markers = {int(n) for n in re.findall(r"\((\d+)\)", str(fact.get("description", "")))}
+            total += max(1, len(markers))
     return total
 
 
@@ -129,6 +136,11 @@ def parse_run(run_dir: Path) -> dict[str, Any]:
         "key_spend": result.get("key_spend_usd"),
         "leads": leads_for(run_dir),
     }
+
+
+def rows_spend(rows: list[dict[str, Any]]) -> float:
+    """Sum of the per-run key spend, used when the cumulative usage API can't be read."""
+    return float(sum(r["key_spend"] for r in rows if isinstance(r.get("key_spend"), (int, float))))
 
 
 def newest_run(framework: str, after: datetime) -> Path | None:
@@ -264,13 +276,22 @@ def main(argv: list[str] | None = None) -> int:
     rows_path = out_dir / "rows.jsonl"
 
     _, key, _ = model_settings()
-    baseline = 0.0 if (cfg.mock or args.dry_run) else (key_spent(key) or 0.0)
+    live = not (cfg.mock or args.dry_run)
+    # Read the starting spend once. If the usage API can't be read, cumulative budgeting
+    # is disabled (rather than falsely reading 0 spent, or aborting as if already over);
+    # the per-run gateway cap in the scope still bounds every single run.
+    baseline = key_spent(key) if live else None
+    if live and baseline is None:
+        say("warning: could not read the key's spend; relying on the per-run gateway cap only")
     say(f"benchmark: {len(grid)} cells -> {out_dir}")
 
     rows: list[dict[str, Any]] = []
+    spent = 0.0
     for cell in grid:
-        if not (cfg.mock or args.dry_run):
-            spent = (key_spent(key) or baseline) - baseline
+        if live and baseline is not None:
+            now = key_spent(key)
+            if now is not None:  # keep the last good reading across a transient API blip
+                spent = now - baseline
             if spent >= cfg.stop_at:
                 say(f"stop: spent ${spent:.4f} reached the ${cfg.stop_at:.2f} ceiling")
                 break
@@ -296,7 +317,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         say("dry-run complete; no runs were executed")
         return 0
-    spent = (key_spent(key) or baseline) - baseline
+    if live and baseline is not None and (final := key_spent(key)) is not None:
+        spent = final - baseline
+    if spent <= 0:  # usage API unavailable: fall back to the per-run measured costs
+        spent = rows_spend(rows)
     (out_dir / "RESULTS.md").write_text(render_results(cfg, rows, spent), encoding="utf-8")
     table = table_rows(rows)
     write_csv(out_dir / "results.csv", table)
