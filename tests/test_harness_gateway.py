@@ -157,11 +157,30 @@ def test_public_name_with_private_address_is_refused() -> None:
         gateway.resolve("localhost", 80, allow_private=False)
 
 
+def _settle(lab: Lab, expected: float, timeout: float = 5.0) -> None:
+    """Wait for the gateway to finish tallying forwarded-request costs.
+
+    The gateway adds a request's cost on its handler thread just after it has sent the
+    reply, so the client can start the next request before that cost is counted. A test
+    that asserts on the running budget must wait for the tally to catch up first.
+    """
+    deadline = time.monotonic() + timeout
+    while lab.rules.llm_cost + 1e-9 < expected and time.monotonic() < deadline:
+        time.sleep(0.005)
+
+
 def test_model_route_swaps_key_and_stops_at_budget(lab: Lab) -> None:
     lab.config["llm"]["connect"] = {"upstream": f"127.0.0.1:{lab.upstream}"}
     port = lab.listen(llm=True)
     sent = {"Authorization": "Bearer placeholder"}
     assert lab.ask("POST", "/api/v1/keys", b"{}", sent, port) == 403
-    codes = [lab.ask("POST", gateway.LLM_PATH, b"{}", sent, port) for _ in range(3)]
+    codes = []
+    forwarded = 0
+    for _ in range(3):
+        code = lab.ask("POST", gateway.LLM_PATH, b"{}", sent, port)
+        codes.append(code)
+        if code == 200:  # each reply reports cost 0.6; wait for it before the next check
+            forwarded += 1
+            _settle(lab, 0.6 * forwarded)
     assert codes == [200, 200, 403]
     assert Upstream.seen[0][2]["authorization"] == "Bearer real-key"
