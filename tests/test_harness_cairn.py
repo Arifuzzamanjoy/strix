@@ -11,6 +11,32 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
+def test_manifest_is_external_agpl_peer() -> None:
+    assert cairn.Cairn.manifest.name == "cairn"
+    assert cairn.Cairn.manifest.external is True  # AGPL source, never vendored here
+    assert cairn.Cairn.manifest.license == "AGPL-3.0"
+    assert cairn.Cairn.needs_llm_route is True  # its worker calls the model via the gateway
+
+
+def test_count_leads_follows_enumeration_not_fact_count() -> None:
+    # Cairn records one summary fact that enumerates its findings as "(1) ... (N)";
+    # the count follows the enumeration, not the number of facts. origin/goal are excluded
+    # by the caller, so count_leads only sees real findings.
+    facts = [
+        {
+            "id": "f001",
+            "description": (
+                "Confirmed weaknesses: (1) SQL injection; (2) directory listing; "
+                "(3) OAuth clientId leak (1005-abc not a count); (4) weak MD5."
+            ),
+        }
+    ]
+    assert cairn.count_leads(facts) == 4
+    # A fact with no enumeration markers counts as a single finding.
+    assert cairn.count_leads([{"id": "f001", "description": "exposed admin panel"}]) == 1
+    assert cairn.count_leads([]) == 0
+
+
 def test_referenced_paths_picks_output_paths_not_target_urls() -> None:
     project = {
         "facts": [

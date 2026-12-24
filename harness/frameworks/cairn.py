@@ -23,7 +23,7 @@ import yaml
 from docker import errors
 
 from harness.fence import IMAGE, LABEL, LLM_HOST, LLM_PORT
-from harness.frameworks.base import Framework, Outcome
+from harness.frameworks.base import Framework, Manifest, Outcome
 from strix.runtime.docker_connection import connect_docker
 
 
@@ -49,9 +49,31 @@ _REPORT_HINTS = ("report", "finding", "weakness", "summary", "assessment")
 WRITE_UP_LIMIT = 200_000
 
 
+def count_leads(facts: list[dict[str, Any]]) -> int:
+    """Claimed weaknesses in Cairn's facts.
+
+    Cairn usually records one summary fact that enumerates its findings as "(1) ... (N)",
+    so count those markers; a fact with none counts as one finding. ``origin``/``goal`` are
+    bookkeeping, not findings, and are excluded by the caller.
+    """
+    total = 0
+    for fact in facts:
+        markers = {int(n) for n in re.findall(r"\((\d+)\)", str(fact.get("description", "")))}
+        total += max(1, len(markers))
+    return total
+
+
 class Cairn(Framework):
     name = "cairn"
     needs_llm_route = True
+    manifest = Manifest(
+        name="cairn",
+        kind="peer",
+        license="AGPL-3.0",
+        external=True,
+        commercial_ok=True,
+        homepage="https://github.com/oritera/Cairn",
+    )
 
     def __init__(self) -> None:
         super().__init__()
@@ -235,6 +257,7 @@ class Cairn(Framework):
         return Outcome(
             summary={"technical_analysis": analysis} if analysis else {},
             note=note,
+            leads=count_leads(facts),
         )
 
 

@@ -49,6 +49,25 @@ class RunContext:
         return text
 
 
+@dataclass(frozen=True)
+class Manifest:
+    """What an adapter declares about itself, for the registry and the license gate.
+
+    ``kind`` is how it plugs in: a ``peer`` runs an agent against the target, an
+    ``optimizer`` wraps a peer and tunes it (see ``harness.optimize``), a ``provider`` is a
+    model or substrate rather than a standalone agent. ``external`` marks code or an image
+    installed separately and never vendored here (Cairn). ``commercial_ok`` is False for a
+    research-only license; the runner then refuses unless the operator opts in.
+    """
+
+    name: str
+    kind: str = "peer"
+    license: str = "unknown"
+    external: bool = False
+    commercial_ok: bool = True
+    homepage: str = ""
+
+
 @dataclass
 class Outcome:
     """Results in one shape for every framework."""
@@ -59,10 +78,14 @@ class Outcome:
     note: str = ""
     # Set when the framework stopped itself early, for example at its budget.
     cut_short: str = ""
+    # The adapter's own count of claimed weaknesses ("unproven suspicions"); each adapter
+    # counts them from its own output, so the benchmark needs no per-framework parsing.
+    leads: int | None = None
 
 
 class Framework(ABC):
     name: ClassVar[str]
+    manifest: ClassVar[Manifest]
     # True when the agent calls the model from inside its container.
     needs_llm_route: ClassVar[bool] = False
 

@@ -17,7 +17,7 @@ from __future__ import annotations
 import subprocess
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 import requests
 
@@ -36,10 +36,29 @@ DEFAULT_HOST = "172.17.0.1"
 
 @dataclass(frozen=True)
 class Challenge:
-    """One Juice Shop challenge, named by its stable key and its human title."""
+    """One solved item of ground truth, named by its stable key and its human title."""
 
     key: str
     name: str
+
+
+@runtime_checkable
+class Scoreboard(Protocol):
+    """A target that proves what was solved, independent of which framework ran.
+
+    This is the seam that keeps scoring framework-neutral: the benchmark resets the target
+    to a known-clean state, runs any adapter, then reads what the target itself marks solved.
+    ``JuiceShop`` is the first implementation; a CTF flag check or a seeded-bug oracle can be
+    another without touching the benchmark.
+    """
+
+    def reset(self) -> list[Challenge]:
+        """Return the target to a clean state and report what it already marks solved."""
+        ...
+
+    def solved(self) -> list[Challenge]:
+        """What the target marks solved right now."""
+        ...
 
 
 def solved_in(challenges: list[dict[str, Any]]) -> list[Challenge]:

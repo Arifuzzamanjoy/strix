@@ -22,7 +22,6 @@ import argparse
 import csv
 import json
 import os
-import re
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -38,6 +37,7 @@ from harness.lab import (
     Challenge,
     JuiceShop,
     LabError,
+    Scoreboard,
     newly_solved,
 )
 
@@ -143,36 +143,6 @@ def _count(entries: list[dict[str, Any]], kind: str, event: str) -> int:
     return sum(1 for e in entries if e.get("kind") == kind and e.get("event") == event)
 
 
-def leads_for(run_dir: Path) -> int:
-    """Claimed weaknesses / review items the framework recorded (not confirmed)."""
-    total = 0
-    for sarif in run_dir.glob("strix_runs/*/findings.sarif"):
-        try:
-            data = json.loads(sarif.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        for run in data.get("runs", []):
-            for result in run.get("results", []):
-                text = result.get("message", {}).get("text", "").lower()
-                # Negative determinations are not leads.
-                if not any(neg in text for neg in ("ruled out", "no issue", "not applicable")):
-                    total += 1
-    project = run_dir / "cairn-project.json"
-    if project.exists():
-        try:
-            facts = json.loads(project.read_text(encoding="utf-8")).get("facts", [])
-        except (OSError, ValueError):
-            facts = []
-        for fact in facts:
-            if fact.get("id") in ("origin", "goal"):
-                continue
-            # Cairn usually records a single summary fact that enumerates its findings as
-            # "(1) ... (2) ...", so count those markers; a fact with none is one finding.
-            markers = {int(n) for n in re.findall(r"\((\d+)\)", str(fact.get("description", "")))}
-            total += max(1, len(markers))
-    return total
-
-
 def parse_run(run_dir: Path) -> dict[str, Any]:
     result = json.loads((run_dir / "result.json").read_text(encoding="utf-8"))
     requests_path = run_dir / "requests.jsonl"
@@ -187,7 +157,9 @@ def parse_run(run_dir: Path) -> dict[str, Any]:
         "blocked": _count(entries, "target", "blocked"),
         "llm": _count(entries, "llm", "forwarded"),
         "key_spend": result.get("key_spend_usd"),
-        "leads": leads_for(run_dir),
+        # Each adapter counts its own claimed weaknesses into result.json; no per-framework
+        # parsing lives here any more.
+        "leads": result.get("leads"),
     }
 
 
@@ -330,7 +302,7 @@ def render_results(cfg: BenchConfig, rows: list[dict[str, Any]], spent: float) -
     return "\n".join(lines) + "\n"
 
 
-def reset_target(target: JuiceShop | None) -> list[Challenge] | None:
+def reset_target(target: Scoreboard | None) -> list[Challenge] | None:
     """Bring up a fresh target for the next cell; None when challenges are not tracked.
 
     None is also returned when the reset fails, so the cell still runs but its proven
@@ -351,7 +323,7 @@ def reset_target(target: JuiceShop | None) -> list[Challenge] | None:
 
 
 def record_proven(
-    target: JuiceShop | None, before: list[Challenge] | None, row: dict[str, Any]
+    target: Scoreboard | None, before: list[Challenge] | None, row: dict[str, Any]
 ) -> None:
     """Count the challenges the target marked solved during the run and store them."""
     if target is None or before is None:

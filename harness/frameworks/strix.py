@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from harness.fence import LABEL
-from harness.frameworks.base import Framework, Outcome
+from harness.frameworks.base import Framework, Manifest, Outcome
 from strix.interface.viewer.transcript import read_run_summary, read_vulnerabilities
 
 
@@ -46,6 +46,26 @@ def config_env(run: RunContext) -> dict[str, str]:
     return settings
 
 
+# SARIF messages that record a negative determination, not a claimed weakness.
+_NOT_A_LEAD = ("ruled out", "no issue", "not applicable")
+
+
+def count_leads(run_dir: Path) -> int:
+    """Claimed weaknesses in Strix's SARIF: results not marked as a negative finding."""
+    total = 0
+    for sarif in run_dir.glob("strix_runs/*/findings.sarif"):
+        try:
+            data = json.loads(sarif.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        for run in data.get("runs", []):
+            for result in run.get("results", []):
+                text = result.get("message", {}).get("text", "").lower()
+                if not any(neg in text for neg in _NOT_A_LEAD):
+                    total += 1
+    return total
+
+
 def stopped_at_budget(folder: Path) -> bool:
     """Strix ends with status 'completed' even when its budget stopped it."""
     log = folder / "strix.log"
@@ -57,6 +77,14 @@ def stopped_at_budget(folder: Path) -> bool:
 
 class Strix(Framework):
     name = "strix"
+    manifest = Manifest(
+        name="strix",
+        kind="peer",
+        license="Apache-2.0",
+        external=False,
+        commercial_ok=True,
+        homepage="https://github.com/usestrix/strix",
+    )
 
     def __init__(self) -> None:
         super().__init__()
@@ -107,9 +135,10 @@ class Strix(Framework):
             self._config.unlink(missing_ok=True)
 
     def collect(self, run: RunContext) -> Outcome:
+        leads = count_leads(run.run_dir)
         folders = sorted((run.run_dir / "strix_runs").glob("*/run.json"))
         if not folders:
-            return Outcome(note="Strix wrote no run record.")
+            return Outcome(note="Strix wrote no run record.", leads=leads)
         folder = folders[-1].parent
         record = read_run_summary(folder)
         results: dict[str, Any] = record.get("scan_results") or {}
@@ -121,4 +150,5 @@ class Strix(Framework):
             findings=[item for item in read_vulnerabilities(folder) if isinstance(item, dict)],
             cost_usd=cost,
             note=f"Strix reported status '{record.get('status', 'unknown')}'.",
+            leads=leads,
         )

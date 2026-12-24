@@ -148,10 +148,21 @@ def apply_budget_cap(scope: Scope, max_budget: float | None) -> Scope:
     return replace(scope, max_budget_usd=min(scope.max_budget_usd, max_budget))
 
 
+def license_gate(framework: Framework, *, allow_noncommercial: bool) -> None:
+    """Refuse a research-only framework unless the operator has opted in."""
+    manifest = getattr(framework, "manifest", None)
+    if manifest is not None and not manifest.commercial_ok and not allow_noncommercial:
+        raise ScopeError(
+            f"{framework.name} is licensed for research use only ({manifest.license}); "
+            "pass --allow-noncommercial to run it anyway"
+        )
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     scope = apply_budget_cap(load_scope(args.scope), args.max_budget)
     targets = [scope.check_target(url) for url in args.target]
     framework = FRAMEWORKS[args.framework]()
+    license_gate(framework, allow_noncommercial=args.allow_noncommercial)
     ledger = HourLedger(STATE_DIR, scope.engagement)
     with single_run(STATE_DIR):
         started = datetime.now(UTC)
@@ -227,6 +238,7 @@ def _guarded_run(
         "requests": {name: counts[name] for name in ("forwarded", "blocked", "failed")},
         "cost_usd": outcome.cost_usd,
         "key_spend_usd": key_spend,
+        "leads": outcome.leads,
         "note": outcome.note,
         "summary": outcome.summary,
         "findings": outcome.findings,
@@ -371,6 +383,11 @@ def parser() -> argparse.ArgumentParser:
                 type=float,
                 metavar="USD",
                 help="cap the per-run model budget below the scope's value",
+            )
+            command.add_argument(
+                "--allow-noncommercial",
+                action="store_true",
+                help="run a framework whose licence permits research use only",
             )
     return root
 

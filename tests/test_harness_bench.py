@@ -54,61 +54,6 @@ def test_build_grid_order_and_size(tmp_path: Path) -> None:
     assert grid[0].tag == "cairn-deepseek-v4.1-flash-r1"
 
 
-def test_leads_counts_sarif_and_facts(tmp_path: Path) -> None:
-    run = tmp_path / "run"
-    sarif_dir = run / "strix_runs" / "t"
-    sarif_dir.mkdir(parents=True)
-    (sarif_dir / "findings.sarif").write_text(
-        json.dumps(
-            {
-                "runs": [
-                    {
-                        "results": [
-                            {"message": {"text": "SQLi — Requires further review"}},
-                            {"message": {"text": "git exposure — Ruled out: none"}},
-                            {"message": {"text": "headers — No issue identified"}},
-                        ]
-                    }
-                ]
-            }
-        ),
-        encoding="utf-8",
-    )
-    (run / "cairn-project.json").write_text(
-        json.dumps({"facts": [{"id": "origin"}, {"id": "goal"}, {"id": "f001"}, {"id": "f002"}]}),
-        encoding="utf-8",
-    )
-    # 1 non-negative SARIF item + 2 real facts (origin/goal excluded) == 3.
-    assert bench.leads_for(run) == 3
-
-
-def test_leads_counts_cairn_enumerated_findings(tmp_path: Path) -> None:
-    # Cairn records one summary fact that enumerates its findings as "(1) ... (N)";
-    # the count must follow the enumeration, not the single fact.
-    run = tmp_path / "run"
-    run.mkdir()
-    (run / "cairn-project.json").write_text(
-        json.dumps(
-            {
-                "facts": [
-                    {"id": "origin"},
-                    {"id": "goal"},
-                    {
-                        "id": "f001",
-                        "description": (
-                            "Confirmed weaknesses: (1) SQL injection; (2) directory listing; "
-                            "(3) OAuth clientId leak (1005-abc not a count); (4) weak MD5."
-                        ),
-                    },
-                ]
-            }
-        ),
-        encoding="utf-8",
-    )
-    # Four enumerated findings, despite only one fact and a non-count "(1005-abc...)".
-    assert bench.leads_for(run) == 4
-
-
 def test_rows_spend_sums_measured_costs_ignoring_missing() -> None:
     rows = [
         {"key_spend": 0.05},
@@ -123,7 +68,7 @@ def test_parse_run_reads_metrics(tmp_path: Path) -> None:
     run = tmp_path / "20260101-000000-cairn-abcd"
     run.mkdir()
     (run / "result.json").write_text(
-        json.dumps({"ended": "finished", "minutes": 2.3, "key_spend_usd": 0.006}),
+        json.dumps({"ended": "finished", "minutes": 2.3, "key_spend_usd": 0.006, "leads": 5}),
         encoding="utf-8",
     )
     (run / "requests.jsonl").write_text(
@@ -143,6 +88,7 @@ def test_parse_run_reads_metrics(tmp_path: Path) -> None:
     assert row["blocked"] == 1
     assert row["llm"] == 1
     assert row["key_spend"] == 0.006
+    assert row["leads"] == 5  # read straight from result.json, written by the adapter
 
 
 def sample_rows() -> list[dict[str, object]]:
