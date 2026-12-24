@@ -9,10 +9,11 @@ total cannot run past ``budget_usd`` by starting one more full-budget cell.
     uv run --no-sync python -m harness.bench --config bench.json
     uv run --no-sync python -m harness.bench --config bench.json --dry-run   # no spend
 
-Scoring note: the measurable columns (run result, run time, requests, unproven
-suspicions, model cost) are filled automatically. "Proven flaws" still need a person
-to check each suspicion against the target's known issues, so that column is left
-for manual review. Results land as RESULTS.md plus results.csv / results.json.
+Scoring note: every column is filled automatically. With ``fresh_target`` set, the
+runner starts each cell on a brand-new Juice Shop and records the challenges the app
+itself marks solved during the run as the "Proven flaws"; "Unproven suspicions" stay the
+weaknesses the framework merely claimed. Results land as RESULTS.md plus
+results.csv / results.json (the proven challenge names go to results.json and rows.jsonl).
 """
 
 from __future__ import annotations
@@ -30,6 +31,15 @@ from pathlib import Path
 from typing import Any
 
 from harness.__main__ import RUNS_DIR, key_spent, model_settings, say
+from harness.lab import (
+    DEFAULT_CONTAINER,
+    DEFAULT_IMAGE,
+    DEFAULT_PORT,
+    Challenge,
+    JuiceShop,
+    LabError,
+    newly_solved,
+)
 
 
 @dataclass(frozen=True)
@@ -56,6 +66,13 @@ class BenchConfig:
     min_cell_usd: float = 0.02
     mock: bool = False
     out: str = ""
+    # When set, reset the target to a fresh Juice Shop before each cell and count the
+    # challenges it marks solved during the run (the auto-filled "Proven flaws" column).
+    fresh_target: bool = False
+    juice_image: str = DEFAULT_IMAGE
+    juice_container: str = DEFAULT_CONTAINER
+    juice_port: int = DEFAULT_PORT
+    juice_api: str = ""  # host-side base URL for /api/Challenges; derived when empty
 
     @property
     def stop_at(self) -> float:
@@ -87,6 +104,16 @@ def scope_budget(scope: str) -> float:
         return float(raw["max_budget_usd"])
     except (OSError, ValueError, KeyError, TypeError):
         return DEFAULT_SCOPE_BUDGET
+
+
+def lab_for(cfg: BenchConfig) -> JuiceShop:
+    """The disposable Juice Shop the benchmark resets before each cell."""
+    return JuiceShop(
+        image=cfg.juice_image,
+        container=cfg.juice_container,
+        port=cfg.juice_port,
+        base_url=cfg.juice_api,
+    )
 
 
 def load_config(path: Path) -> BenchConfig:
@@ -223,6 +250,9 @@ NUMERIC_COLUMNS = (
     "Unproven suspicions",
     "Model cost (USD)",
 )
+# An audit-only field kept out of RESULTS.md and results.csv (which stay at COLUMNS) but
+# carried in results.json: the names of the challenges counted under "Proven flaws".
+AUDIT_COLUMN = "Proven challenges"
 
 
 def _cell(value: Any) -> str:
@@ -232,12 +262,15 @@ def _cell(value: Any) -> str:
 def table_rows(rows: list[dict[str, Any]]) -> list[dict[str, str]]:
     """One record per run, keyed by the plain column names.
 
-    "Proven flaws (with evidence)" is left empty for a person to fill: only a human
-    can match a suspicion to a known issue and call it proven.
+    "Proven flaws (with evidence)" holds the count of challenges the target marked solved
+    during the run, or is left empty when the run did not track a fresh target. The names
+    of those challenges travel in the audit-only ``AUDIT_COLUMN`` for results.json.
     """
     out: list[dict[str, str]] = []
     for row in rows:
         spend = row.get("key_spend")
+        proven = row.get("proven")
+        names = "; ".join(c.get("name", "") for c in row.get("proven_challenges", []))
         out.append(
             {
                 "Framework": _cell(row.get("framework")),
@@ -245,9 +278,10 @@ def table_rows(rows: list[dict[str, Any]]) -> list[dict[str, str]]:
                 "Run result": _cell(row.get("ended")),
                 "Run time (min)": _cell(row.get("minutes")),
                 "Requests sent to Juice Shop": _cell(row.get("forwarded")),
-                "Proven flaws (with evidence)": "",
+                "Proven flaws (with evidence)": "" if proven is None else str(proven),
                 "Unproven suspicions": _cell(row.get("leads")),
                 "Model cost (USD)": f"{spend:.4f}" if isinstance(spend, (int, float)) else "",
+                AUDIT_COLUMN: names,
             }
         )
     return out
@@ -255,7 +289,8 @@ def table_rows(rows: list[dict[str, Any]]) -> list[dict[str, str]]:
 
 def write_csv(path: Path, table: list[dict[str, str]]) -> None:
     with path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(COLUMNS))
+        # extrasaction="ignore" drops the audit-only column so the CSV keeps to COLUMNS.
+        writer = csv.DictWriter(handle, fieldnames=list(COLUMNS), extrasaction="ignore")
         writer.writeheader()
         writer.writerows(table)
 
@@ -283,13 +318,52 @@ def render_results(cfg: BenchConfig, rows: list[dict[str, Any]], spent: float) -
         f"**Total measured model cost: ${spent:.4f}.**",
         "",
         "_Unproven suspicions_ are claimed weaknesses / review items the framework recorded. "
-        "_Proven flaws (with evidence)_ is left empty on purpose: a person must check each "
-        "suspicion against the target's known issues (for Juice Shop, `GET /api/Challenges`) "
-        "and fill in the ones that hold up. Model cost is the real OpenRouter key delta, which "
-        "settles a little higher than shown because the usage API lags. The same rows are in "
-        "`results.csv` and `results.json` for your own analysis.",
+        "_Proven flaws (with evidence)_ is the number of Juice Shop challenges the target itself "
+        "marked solved during the run: each cell starts on a fresh target (nothing solved), and "
+        "the harness diffs `GET /api/Challenges` before and after, so the app proves the flaw, "
+        "not a person. The solved challenge names are in `results.json` and `rows.jsonl`. A single "
+        "run is noisy — the same cell can prove a different count next time — so repeat for a "
+        "stable figure. Model cost is the real OpenRouter key delta, which settles a little higher "
+        "than shown because the usage API lags. The same rows are in `results.csv` and "
+        "`results.json` for your own analysis.",
     ]
     return "\n".join(lines) + "\n"
+
+
+def reset_target(target: JuiceShop | None) -> list[Challenge] | None:
+    """Bring up a fresh target for the next cell; None when challenges are not tracked.
+
+    None is also returned when the reset fails, so the cell still runs but its proven
+    count is left blank rather than scored against a stale or missing target.
+    """
+    if target is None:
+        return None
+    try:
+        before = target.reset()
+    except LabError as exc:
+        say(f"    warning: no fresh target ({exc}); proven left blank")
+        return None
+    if before:
+        say(f"    warning: fresh target already shows {len(before)} solved")
+    else:
+        say("    fresh target: 0 solved")
+    return before
+
+
+def record_proven(
+    target: JuiceShop | None, before: list[Challenge] | None, row: dict[str, Any]
+) -> None:
+    """Count the challenges the target marked solved during the run and store them."""
+    if target is None or before is None:
+        return
+    try:
+        gained = newly_solved(before, target.solved())
+    except LabError as exc:
+        say(f"    warning: could not read solved challenges ({exc})")
+        return
+    row["proven"] = len(gained)
+    row["proven_challenges"] = [{"key": c.key, "name": c.name} for c in gained]
+    say(f"    proven: {len(gained)} challenge(s) solved")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -316,6 +390,7 @@ def main(argv: list[str] | None = None) -> int:
     say(f"benchmark: {len(grid)} cells -> {out_dir}")
 
     scope_cap = scope_budget(cfg.scope)
+    target = lab_for(cfg) if (live and cfg.fresh_target) else None
     rows: list[dict[str, Any]] = []
     spent = 0.0
     for cell in grid:
@@ -332,6 +407,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 break
         say(f">>> {cell.tag}")
+        fresh = reset_target(target)
         started = datetime.now(UTC)
         rc = run_cell(cfg, cell, dry_run=args.dry_run, max_budget=budget)
         if args.dry_run:
@@ -345,10 +421,14 @@ def main(argv: list[str] | None = None) -> int:
             "rc": rc,
             **(parse_run(run_dir) if run_dir else {}),
         }
+        record_proven(target, fresh, row)
         rows.append(row)
         with rows_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(row) + "\n")
-        say(f"<<< {cell.tag} rc={rc} spend={row.get('key_spend')} leads={row.get('leads')}")
+        say(
+            f"<<< {cell.tag} rc={rc} spend={row.get('key_spend')} "
+            f"leads={row.get('leads')} proven={row.get('proven')}"
+        )
 
     if args.dry_run:
         say("dry-run complete; no runs were executed")

@@ -95,6 +95,7 @@ cp scope-bench.example.json scope-bench.json
 | `budget_usd` | hard spend ceiling across all runs |
 | `margin_usd` | held back from the budget to absorb OpenRouter's usage-meter lag |
 | `min_cell_usd` | smallest budget worth starting a cell with; below it the grid stops (default `0.02`) |
+| `fresh_target` | reset to a brand-new Juice Shop before each cell and auto-count solved challenges (default `true` in the example; see §7) |
 
 `scope-bench.json` holds the per-run caps (`max_budget_usd`, `max_hours_per_run`,
 `max_requests`, `memory`, …) and maps the lab host to the local target via
@@ -132,14 +133,29 @@ The table columns are: **Framework**, **Model**, **Run result**, **Run time (min
 **Requests sent to Juice Shop**, **Proven flaws (with evidence)**, **Unproven suspicions**,
 **Model cost (USD)**.
 
-**Scoring.** Every column except one is automatic. **Unproven suspicions** is a coarse
-auto-count: for Strix, SARIF items not marked "ruled out / no issue"; for Cairn, the
-findings it enumerates in its facts (it tends to record one summary fact listing
-"(1) … (N)", so the count follows that, not the number of facts). The detailed findings
-live in each run's report — for Cairn, in the write-up copied to `cairn-container/`.
-**Proven flaws (with evidence)** is left empty for a person to fill by checking each
-suspicion against the target's known issues; for Juice Shop that reference list is
-`GET http://<target>/api/Challenges` (107 items).
+**Scoring.** Every column is automatic. **Unproven suspicions** is a coarse auto-count:
+for Strix, SARIF items not marked "ruled out / no issue"; for Cairn, the findings it
+enumerates in its facts (it tends to record one summary fact listing "(1) … (N)", so the
+count follows that, not the number of facts). The detailed findings live in each run's
+report — for Cairn, in the write-up copied to `cairn-container/`.
+
+**Proven flaws (with evidence)** is filled by the target itself, not by hand, when
+`fresh_target` is on. Juice Shop tracks which of its 107 built-in challenges have been
+solved and serves that record at `GET http://<target>/api/Challenges`. Before each cell
+the harness replaces the target with a brand-new Juice Shop container (so nothing is
+solved to begin with — it prints `fresh target: 0 solved`), runs the framework, then
+diffs the challenge record and counts the ones that flipped to solved **during that run**.
+The app sets those flags itself when a real attack lands, so the count can't be faked and
+the same rule applies to every framework and model. The solved challenge names are saved
+to `results.json` (the `Proven challenges` field) and to each `rows.jsonl` record, so a
+person can still audit exactly which flaws were proven.
+
+A single run is noisy — the same framework/model can prove a different number of
+challenges from one run to the next — so raise `repeats` and compare the spread rather
+than reading one run as a verdict. With `fresh_target` off, the column is left blank for
+manual review (check each suspicion against `GET /api/Challenges` yourself). Resetting a
+fresh target per cell also means the `make juice-shop` container is recreated by the
+benchmark, so you don't need to restart it between runs.
 
 ## Cost note
 

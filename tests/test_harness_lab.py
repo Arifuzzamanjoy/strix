@@ -1,0 +1,109 @@
+"""Fresh lab target and challenge scoring."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from harness import lab
+from harness.lab import Challenge, JuiceShop, LabError
+
+
+def test_solved_in_filters_and_keys() -> None:
+    raw = [
+        {"solved": True, "key": "k1", "name": "One"},
+        {"solved": False, "key": "k2", "name": "Two"},
+        {"solved": True, "id": 7, "name": "No key"},  # key falls back to id
+        {"solved": True, "name": "Only name"},  # then to name
+    ]
+    got = lab.solved_in(raw)
+    assert got == [
+        Challenge("k1", "One"),
+        Challenge("7", "No key"),
+        Challenge("Only name", "Only name"),
+    ]
+
+
+def test_newly_solved_diffs_by_key() -> None:
+    before = [Challenge("a", "A"), Challenge("b", "B")]
+    after = [Challenge("a", "A"), Challenge("b", "B"), Challenge("c", "C")]
+    assert lab.newly_solved(before, after) == [Challenge("c", "C")]
+    # Nothing new -> empty; order of `after` is preserved for the gained ones.
+    assert lab.newly_solved(after, after) == []
+
+
+def test_api_default_and_override() -> None:
+    assert JuiceShop().api() == "http://172.17.0.1:3001"
+    assert JuiceShop(host="127.0.0.1", port=3005).api() == "http://127.0.0.1:3005"
+    assert JuiceShop(base_url="http://example.test:3001/").api() == "http://example.test:3001"
+
+
+def _fake_get(payload: Any, *, status_error: Exception | None = None) -> Any:
+    def get(_url: str, timeout: float) -> SimpleNamespace:  # noqa: ARG001
+        def raise_for_status() -> None:
+            if status_error is not None:
+                raise status_error
+
+        return SimpleNamespace(raise_for_status=raise_for_status, json=lambda: payload)
+
+    return get
+
+
+def test_fetch_parses_and_solved_reads_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = {
+        "data": [{"solved": True, "key": "k1", "name": "One"}, {"solved": False, "key": "k2"}]
+    }
+    monkeypatch.setattr(lab.requests, "get", _fake_get(payload))
+    assert JuiceShop().solved() == [Challenge("k1", "One")]
+
+
+def test_fetch_raises_on_bad_shape(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(lab.requests, "get", _fake_get({"data": "nope"}))
+    with pytest.raises(LabError, match="unexpected shape"):
+        JuiceShop().solved()
+
+
+def test_fetch_raises_on_http_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    boom = lab.requests.RequestException("down")
+    monkeypatch.setattr(lab.requests, "get", _fake_get({}, status_error=boom))
+    with pytest.raises(LabError, match="cannot read"):
+        JuiceShop().solved()
+
+
+def test_reset_recreates_container_and_returns_solved(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, ...]] = []
+
+    def fake_docker(*args: str) -> tuple[int, str]:
+        calls.append(args)
+        return 0, "container-id"
+
+    monkeypatch.setattr(lab, "_docker", fake_docker)
+    monkeypatch.setattr(
+        JuiceShop,
+        "_fetch",
+        lambda _self: [{"solved": True, "key": "k1", "name": "One"}],
+    )
+    before = JuiceShop(image="img", container="js", port=3002).reset()
+    assert before == [Challenge("k1", "One")]
+    assert calls[0] == ("rm", "-f", "js")
+    assert calls[1] == ("run", "-d", "--name", "js", "-p", "3002:3000", "img")
+
+
+def test_reset_raises_when_run_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_docker(*args: str) -> tuple[int, str]:
+        return (0, "") if args[0] == "rm" else (1, "no such image")
+
+    monkeypatch.setattr(lab, "_docker", fake_docker)
+    with pytest.raises(LabError, match="could not start"):
+        JuiceShop().reset()
+
+
+def test_wait_ready_times_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    def never(_self: JuiceShop) -> list[dict[str, Any]]:
+        raise LabError("refused")
+
+    monkeypatch.setattr(JuiceShop, "_fetch", never)
+    with pytest.raises(LabError, match="was not ready"):
+        JuiceShop(ready_timeout=0.0)._wait_ready()
