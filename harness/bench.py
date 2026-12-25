@@ -24,9 +24,11 @@ import argparse
 import csv
 import json
 import os
+import platform
 import subprocess
 import sys
-from dataclasses import dataclass
+import time
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -34,6 +36,7 @@ from typing import Any
 from harness.__main__ import RUNS_DIR, key_spent, model_settings, say
 from harness.lab import (
     DEFAULT_CONTAINER,
+    DEFAULT_HOST,
     DEFAULT_IMAGE,
     DEFAULT_PORT,
     Challenge,
@@ -76,6 +79,13 @@ class BenchConfig:
     juice_container: str = DEFAULT_CONTAINER
     juice_port: int = DEFAULT_PORT
     juice_api: str = ""  # host-side base URL for /api/Challenges; derived when empty
+    # Address the target's port is published on, and the address the scorer reads it at.
+    # They default to Docker's bridge gateway, which is right on a plain Linux daemon. Docker
+    # Desktop (including WSL2) cannot publish on the bridge gateway and resolves
+    # host.docker.internal to its own address instead, where a loopback-published port *is*
+    # reachable from containers; set both to 127.0.0.1 there rather than patching the harness.
+    juice_bind: str = DEFAULT_HOST
+    juice_host: str = DEFAULT_HOST
 
     @property
     def stop_at(self) -> float:
@@ -95,6 +105,12 @@ class BenchConfig:
             return None
         return min(scope_cap, remaining)
 
+
+# How long to wait for OpenRouter's usage meter to stop moving before recording the grid
+# total, and how often to re-read it. The meter lags, so the last run's cost usually
+# lands a few seconds after the run itself ends.
+SETTLE_TIMEOUT = 90.0
+SETTLE_INTERVAL = 5.0
 
 REQUIRED = ("target", "scope", "frameworks", "models")
 DEFAULT_SCOPE_BUDGET = 1.0  # matches Scope.max_budget_usd's own default
@@ -132,6 +148,8 @@ def lab_for(cfg: BenchConfig) -> JuiceShop:
         image=cfg.juice_image,
         container=cfg.juice_container,
         port=cfg.juice_port,
+        host=cfg.juice_host,
+        bind=cfg.juice_bind,
         base_url=cfg.juice_api,
     )
 
@@ -176,11 +194,102 @@ def parse_run(run_dir: Path) -> dict[str, Any]:
         "forwarded": _count(entries, "target", "forwarded"),
         "blocked": _count(entries, "target", "blocked"),
         "llm": _count(entries, "llm", "forwarded"),
-        "key_spend": result.get("key_spend_usd"),
+        # The gateway's figure is this run's own model spend, measured per response as the
+        # provider reports it; the key delta is the same money read off an account-wide meter
+        # that lags, which reads as 0.0 for a cell too cheap or too quick for it to catch up.
+        # Prefer the gateway's, fall back to the meter where no cost was reported.
+        "key_spend": _run_spend(result),
+        "key_spend_meter": result.get("key_spend_usd"),
+        "gateway_spend": result.get("gateway_spend_usd"),
         # Each adapter counts its own claimed weaknesses into result.json; no per-framework
         # parsing lives here any more.
         "leads": result.get("leads"),
     }
+
+
+def settled_key_spend(key: str, *, timeout: float = SETTLE_TIMEOUT) -> float | None:
+    """The key's usage once OpenRouter's meter stops moving, or the last reading on timeout.
+
+    The meter lags the calls that produced it by longer than a short run takes, so reading it
+    the moment the grid ends under-reports the total — a cheap cell (one small model call) can
+    even read as $0.0000 while the money was really spent. Polling until two consecutive
+    readings agree lets the last run's cost land before it is recorded, so the reported total
+    matches the key and a reproduced run reports the same number. Bounded, so a meter that
+    never settles delays the summary by at most ``timeout`` rather than hanging the benchmark.
+    """
+    last = key_spent(key)
+    if last is None:
+        return None
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        time.sleep(SETTLE_INTERVAL)
+        current = key_spent(key)
+        if current is None:
+            return last
+        if current == last:
+            return current
+        last = current
+    return last
+
+
+def _command(*args: str) -> str:
+    """One line of output from a command, empty when it is unavailable or fails."""
+    try:
+        done = subprocess.run(args, capture_output=True, text=True, timeout=30, check=False)  # noqa: S603
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return done.stdout.strip().splitlines()[0] if done.returncode == 0 and done.stdout else ""
+
+
+def image_digests(names: list[str]) -> dict[str, str]:
+    """The repo digest (or local image id) of each image, so a rerun can tell them apart.
+
+    A tag is not a version: `:latest` and even a pinned tag can be re-pushed, so results that
+    only name a tag cannot be matched to the bits that produced them.
+    """
+    digests: dict[str, str] = {}
+    for name in names:
+        if not name:
+            continue
+        inspect = ("docker", "image", "inspect", name, "--format")
+        digest = _command(*inspect, "{{index .RepoDigests 0}}")
+        digests[name] = digest or _command(*inspect, "{{.Id}}")
+    return digests
+
+
+def environment_manifest(cfg: BenchConfig) -> dict[str, Any]:
+    """What produced these results: code, images and host, recorded beside the table.
+
+    Written for a reader reproducing the run later. A results table alone does not say which
+    commit, which image or which daemon it came from, and every one of those changes the score.
+    """
+    commit = _command("git", "rev-parse", "HEAD")
+    dirty = bool(_command("git", "status", "--porcelain"))
+    return {
+        "recorded": datetime.now(UTC).isoformat(timespec="seconds"),
+        "git": {"commit": commit, "dirty": dirty},
+        "python": sys.version.split()[0],
+        "platform": platform.platform(),
+        "docker": _command("docker", "version", "--format", "{{.Server.Version}}"),
+        "uv": _command("uv", "--version"),
+        "images": image_digests(
+            [
+                cfg.juice_image,
+                cfg.cairn_image or "",
+                os.environ.get("DSPY_IMAGE", "strix-dspy-agent"),
+            ]
+        ),
+        "config": asdict(cfg),
+    }
+
+
+def _run_spend(result: dict[str, Any]) -> float | None:
+    """This run's model spend: the gateway's per-response figure, else the key's own delta."""
+    gateway = result.get("gateway_spend_usd")
+    if isinstance(gateway, (int, float)):
+        return float(gateway)
+    meter = result.get("key_spend_usd")
+    return float(meter) if isinstance(meter, (int, float)) else None
 
 
 def rows_spend(rows: list[dict[str, Any]]) -> float:
@@ -327,8 +436,8 @@ def write_csv(path: Path, table: list[dict[str, str]]) -> None:
         writer.writerows(table)
 
 
-def write_json(path: Path, table: list[dict[str, str]]) -> None:
-    path.write_text(json.dumps(table, indent=2) + "\n", encoding="utf-8")
+def write_json(path: Path, data: Any) -> None:
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
 def render_results(cfg: BenchConfig, rows: list[dict[str, Any]], spent: float) -> str:
@@ -379,8 +488,26 @@ def reset_target(target: Scoreboard | None) -> list[Challenge] | None:
     if before:
         say(f"    warning: fresh target already shows {len(before)} solved")
     else:
-        say("    fresh target: 0 solved")
+        say(f"    fresh target: 0 solved{_ceiling(target)}")
     return before
+
+
+def _ceiling(target: Scoreboard | None) -> str:
+    """How many challenges this target can actually mark solved, when it will say.
+
+    The target ships more challenges than it enables: it turns some off when it detects a
+    container and says so in ``disabledEnv``, while still listing them. Reporting the
+    reachable ceiling keeps the proven counts from being read against a total that no agent
+    could reach.
+    """
+    enablement = getattr(target, "enablement", None)
+    if enablement is None:
+        return ""
+    try:
+        enabled, total = enablement()
+    except LabError:
+        return ""
+    return f" ({enabled} of {total} challenges solvable here)" if total else ""
 
 
 def record_proven(
@@ -489,7 +616,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         say("dry-run complete; no runs were executed")
         return 0
-    if live and baseline is not None and (final := key_spent(key)) is not None:
+    if live and baseline is not None and (final := settled_key_spend(key)) is not None:
         spent = final - baseline
     if spent <= 0:  # usage API unavailable: fall back to the per-run measured costs
         spent = rows_spend(rows)
@@ -502,6 +629,7 @@ def write_outputs(
 ) -> None:
     """Write RESULTS.md plus the matching results.csv / results.json."""
     (out_dir / "RESULTS.md").write_text(render_results(cfg, rows, spent), encoding="utf-8")
+    write_json(out_dir / "environment.json", environment_manifest(cfg))
     table = summary_table(aggregate(rows))
     write_csv(out_dir / "results.csv", table)
     write_json(out_dir / "results.json", table)

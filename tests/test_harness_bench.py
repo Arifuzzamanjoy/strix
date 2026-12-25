@@ -15,6 +15,12 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
+@pytest.fixture(autouse=True)
+def _no_settle_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Drop the usage-meter settle delay; unit tests stub the meter, so it never moves."""
+    monkeypatch.setattr(bench, "SETTLE_INTERVAL", 0.0)
+
+
 def write_config(tmp_path: Path, **changes: object) -> Path:
     raw: dict[str, object] = {
         "target": "http://juice.test:3001",
@@ -33,6 +39,46 @@ def test_load_config_defaults(tmp_path: Path) -> None:
     assert cfg.repeats == 1
     assert cfg.budget_usd == 1.0
     assert cfg.stop_at == pytest.approx(0.8)  # budget - margin
+
+
+def test_lab_for_defaults_to_the_bridge_gateway(tmp_path: Path) -> None:
+    lab = bench.lab_for(bench.load_config(write_config(tmp_path)))
+    assert lab.bind == bench.DEFAULT_HOST
+    assert lab.host == bench.DEFAULT_HOST
+
+
+def test_lab_for_carries_a_configured_bind_and_host(tmp_path: Path) -> None:
+    # Docker Desktop (and WSL2) cannot publish on the bridge gateway, so the bind and the
+    # scorer's address are configurable instead of needing the harness patched.
+    cfg = bench.load_config(
+        write_config(tmp_path, juice_bind="127.0.0.1", juice_host="127.0.0.1", juice_port=3011)
+    )
+    lab = bench.lab_for(cfg)
+    assert (lab.bind, lab.host, lab.port) == ("127.0.0.1", "127.0.0.1", 3011)
+    assert lab.api() == "http://127.0.0.1:3011"
+
+
+def test_settled_key_spend_waits_for_the_meter_to_stop_moving(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # OpenRouter's meter lags, so the reading right after a run can miss the run's own cost;
+    # the recorded total is the one the meter comes to rest on.
+    readings = iter([1.0, 1.02, 1.03, 1.03])
+    monkeypatch.setattr(bench, "key_spent", lambda _k: next(readings))
+    assert bench.settled_key_spend("k") == pytest.approx(1.03)
+
+
+def test_settled_key_spend_gives_up_at_the_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A meter that never settles must not hang the benchmark: with no time left to poll, the
+    # first reading is recorded rather than waiting for agreement that never comes.
+    climbing = iter([1.0 + i / 100 for i in range(10)])
+    monkeypatch.setattr(bench, "key_spent", lambda _k: next(climbing))
+    assert bench.settled_key_spend("k", timeout=0.0) == pytest.approx(1.0)
+
+
+def test_settled_key_spend_without_a_usage_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(bench, "key_spent", lambda _k: None)
+    assert bench.settled_key_spend("k") is None
 
 
 def test_load_config_rejects_missing_and_unknown(tmp_path: Path) -> None:
@@ -367,3 +413,57 @@ def test_reused_out_dir_starts_rows_fresh(tmp_path: Path, monkeypatch: pytest.Mo
     tags = [json.loads(line)["tag"] for line in (out_dir / "rows.jsonl").read_text().splitlines()]
     assert "stale-from-a-previous-run" not in tags  # the old detail record was not carried over
     assert tags == ["strix-a-r1"]  # only this run's single cell remains
+
+
+def test_run_spend_prefers_the_gateway_over_the_lagging_meter() -> None:
+    # The meter read 0.0 because it had not caught up; the gateway measured the real cost.
+    result = {"gateway_spend_usd": 0.0046, "key_spend_usd": 0.0}
+    assert bench._run_spend(result) == pytest.approx(0.0046)
+
+
+def test_run_spend_falls_back_to_the_meter() -> None:
+    # No per-response cost reported, so the key delta is all there is.
+    assert bench._run_spend({"gateway_spend_usd": None, "key_spend_usd": 0.02}) == pytest.approx(
+        0.02
+    )
+
+
+def test_run_spend_is_none_when_neither_is_known() -> None:
+    assert bench._run_spend({"gateway_spend_usd": None, "key_spend_usd": None}) is None
+
+
+def test_environment_manifest_records_what_produced_the_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A results table alone cannot be matched to the bits that produced it, so the commit,
+    # the image digests and the daemon are recorded next to it.
+    monkeypatch.setattr(bench, "_command", lambda *_a: "stub")
+    monkeypatch.setattr(bench, "image_digests", lambda names: {n: "sha256:abc" for n in names if n})
+    manifest = bench.environment_manifest(bench.load_config(write_config(tmp_path)))
+    assert manifest["git"] == {"commit": "stub", "dirty": True}
+    assert manifest["docker"] == "stub"
+    assert manifest["config"]["frameworks"] == ["cairn", "strix"]
+    assert all(d.startswith("sha256:") for d in manifest["images"].values())
+
+
+def test_image_digests_falls_back_to_the_image_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A locally built image has no repo digest, so its id identifies it instead.
+    calls: list[str] = []
+
+    def fake(*args: str) -> str:
+        calls.append(args[-1])
+        return "" if "RepoDigests" in args[-1] else "sha256:localid"
+
+    monkeypatch.setattr(bench, "_command", fake)
+    assert bench.image_digests(["local-image", ""]) == {"local-image": "sha256:localid"}
+    assert any("RepoDigests" in c for c in calls)
+
+
+def test_ceiling_reports_the_solvable_count() -> None:
+    target = SimpleNamespace(enablement=lambda: (91, 107))
+    assert bench._ceiling(target) == " (91 of 107 challenges solvable here)"
+
+
+def test_ceiling_is_silent_for_a_target_that_cannot_say() -> None:
+    assert bench._ceiling(SimpleNamespace()) == ""
+    assert bench._ceiling(None) == ""
