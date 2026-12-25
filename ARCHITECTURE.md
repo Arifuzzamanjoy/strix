@@ -80,9 +80,9 @@ class Manifest:
 ```
 
 - `Framework` grows `manifest: ClassVar[Manifest]`.
-- The registry is built from the entry-point group `strixbench.frameworks`, falling back to
-  the in-repo defaults (`strix`, `cairn`). `--framework` choices and the bench `frameworks`
-  list resolve against it.
+- The registry is built from the entry-point group `strix_harness.frameworks`, falling back
+  to the in-repo defaults (`strix`, `cairn`, `dspy`). `--framework` choices and the bench
+  `frameworks` list resolve against it.
 - Adding an agent = write one adapter module + declare the entry point; no change to
   `__main__.py` or `bench.py`.
 
