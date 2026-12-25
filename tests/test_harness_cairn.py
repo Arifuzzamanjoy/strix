@@ -133,3 +133,42 @@ def test_write_up_empty_when_no_markdown(tmp_path: Path) -> None:
     (saved / "evidence.json").write_text("{}", encoding="utf-8")
     assert cairn._write_up(saved) == ""
     assert cairn._write_up(tmp_path / "missing") == ""
+
+
+def test_count_leads_ignores_numbers_that_are_not_an_enumeration() -> None:
+    # A status code in the prose is not a finding Cairn claimed.
+    facts = [{"description": "Server returned HTTP (200) and (404). Findings: (1) XSS (2) SQLi"}]
+    assert cairn.count_leads(facts) == 2
+
+
+def test_count_leads_reads_a_full_summary_enumeration() -> None:
+    facts = [{"description": " ".join(f"({n}) item" for n in range(1, 15))}]
+    assert cairn.count_leads(facts) == 14
+
+
+def test_count_leads_stops_at_a_gap() -> None:
+    assert cairn.count_leads([{"description": "(1) a (2) b (7) stray"}]) == 2
+
+
+def test_count_leads_counts_an_unenumerated_fact_once() -> None:
+    assert cairn.count_leads([{"description": "one observation, no markers"}]) == 1
+
+
+def test_referenced_paths_rejects_traversal() -> None:
+    # These paths come from text the model wrote and are then read out of the container.
+    project = {
+        "facts": [{"description": "saved /tmp/../etc/shadow and /home/kali/../../etc/passwd"}]
+    }
+    assert cairn._referenced_paths(project) == []
+
+
+def test_referenced_paths_keeps_genuine_output_paths() -> None:
+    project = {
+        "facts": [
+            {"description": "report at /tmp/evidence/report.md and /home/kali/workspace/out.json."}
+        ]
+    }
+    assert cairn._referenced_paths(project) == [
+        "/tmp/evidence/report.md",
+        "/home/kali/workspace/out.json",
+    ]

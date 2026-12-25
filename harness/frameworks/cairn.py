@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import posixpath
 import re
 import shutil
 import socket
@@ -55,11 +56,19 @@ def count_leads(facts: list[dict[str, Any]]) -> int:
     Cairn usually records one summary fact that enumerates its findings as "(1) ... (N)",
     so count those markers; a fact with none counts as one finding. ``origin``/``goal`` are
     bookkeeping, not findings, and are excluded by the caller.
+
+    Only an enumeration that starts at ``(1)`` and runs consecutively is counted. Taking every
+    parenthesised number instead let anything else in the prose inflate the count — a mentioned
+    status code ("returned (200) and (404)") added two findings that Cairn never claimed, which
+    showed up in the benchmark's Unproven column as if it had.
     """
     total = 0
     for fact in facts:
         markers = {int(n) for n in re.findall(r"\((\d+)\)", str(fact.get("description", "")))}
-        total += max(1, len(markers))
+        run = 0
+        while run + 1 in markers:
+            run += 1
+        total += max(1, run)
     return total
 
 
@@ -267,16 +276,34 @@ class Cairn(Framework):
 
 
 def _referenced_paths(project: dict[str, Any]) -> list[str]:
-    """Absolute output paths the worker named in its own facts, de-duplicated in order."""
+    """Absolute output paths the worker named in its own facts, de-duplicated in order.
+
+    These paths come out of text the model wrote, and each one is then read out of the worker
+    container, so a traversal segment would reach files the worker never produced:
+    ``/tmp/../etc/shadow`` matched the pattern and was copied into the run folder (and from
+    there into the report) as if it were the worker's own output. Only paths that stay under
+    one of the collected roots after normalising are kept.
+    """
     seen: dict[str, None] = {}
     for fact in project.get("facts", []):
         for match in _PATH_RE.findall(str(fact.get("description", ""))):
             # Drop trailing sentence punctuation the greedy match may have pulled in
             # ("/tmp/evidence/." -> "/tmp/evidence", "/root/scan.json." -> "/root/scan.json").
             path = match.rstrip("/.")
-            if path:
+            if path and _is_contained(path):
                 seen.setdefault(path, None)
     return list(seen)
+
+
+def _is_contained(path: str) -> bool:
+    """Whether ``path`` is an absolute path that still sits under the root it names.
+
+    ``posixpath.normpath`` resolves ``..`` textually, which is what is wanted here: the check
+    is about the path the worker named, not about symlinks in the container (``get_archive``
+    resolves those itself, and the extraction side uses tar's ``data`` filter).
+    """
+    normalised = posixpath.normpath(path)
+    return normalised == path and bool(_PATH_RE.fullmatch(normalised))
 
 
 def _save_output(container: Any, destination: Path, paths: list[str]) -> None:
