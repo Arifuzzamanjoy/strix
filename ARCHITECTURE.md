@@ -1,9 +1,10 @@
 # Harness architecture: supporting many agent frameworks
 
-Status: **proposal, for review.** Nothing here is built yet. This document describes how
-to realign the benchmark harness so that adding a new agent framework is one adapter file
-plus config, while keeping scoring framework-neutral, adding an optimizer axis, and keeping
-external / copyleft tools cleanly separated. It does not change any existing code.
+Status: **partly built** — the core seams described here are now in the tree (see §7); the
+rest stays a roadmap. This document describes how to realign the benchmark harness so that
+adding a new agent framework is one adapter file plus config, while keeping scoring
+framework-neutral, adding an optimizer axis, and keeping external / copyleft tools cleanly
+separated. The realized seams leave Strix and Cairn behaving exactly as before.
 
 The subject is the harness (`harness/`), the guarded runner and benchmark that compare
 pentest agents against a local target behind a network fence. The engine under test (the
@@ -216,6 +217,48 @@ that deliberately changes behavior; that step is guarded by tests.
   optimizer iterations need repeats, not one run (already noted in `BENCHMARK.md`).
 - **Non-goal (now):** no refactor of existing Strix/Cairn behavior, no change to the engine,
   no new paid benchmark runs. Strix stays the default framework.
+
+## 7. Status: what is built on this branch
+
+The realignment above is no longer only a proposal — most of its seams are now in the tree,
+with Strix and Cairn behaving exactly as before:
+
+- **Adapter manifest + entry-point registry** (§2.1) — `Manifest` on every adapter; the
+  registry is discovered via the `strix_harness.frameworks` entry-point group with the in-repo
+  defaults winning on a name clash.
+- **Framework-neutral scoring** (§2.3) — the per-adapter `leads` count replaces the central
+  `bench.leads_for()` branch; `lab.py` sits behind a `Scoreboard` protocol (Juice Shop is one
+  impl).
+- **License gate** (§2.5, §2.4) — `license_gate()` keeps `commercial_ok=False` adapters off
+  unless `--allow-noncommercial` is passed.
+- **Optimizer seam** (§2.4) — `harness/optimize.py`: the `Optimizer` protocol, a shared
+  `Score`, and `TextualOptimizer`, a minimal textual-gradient hill climb (base instruction,
+  one refinement per step, then exploit the best). No model or network, so the benchmark can
+  tune without extra spend; a feedback source on the gateway route can replace the fixed
+  refinements later, budget-counted like any call. This is the TextGrad slot from §4; a full
+  TextGrad wrapper can implement the same protocol.
+
+**One new peer framework: DSPy, not AutoGen.** The brief asked for one of DSPy or AutoGen.
+DSPy is added as a **peer adapter authored as a DSPy program** (the `dspy` framework —
+`harness/frameworks/dspy_agent.py` + `containers/dspy-agent/`), which the §3 table lists as an
+option for DSPy. It was chosen over AutoGen because:
+
+- **It fits the existing model path with no new egress.** DSPy's `dspy.LM` is an
+  OpenAI-compatible client, so the agent's calls route through the gateway `LlmRoute` and are
+  budget-capped exactly like Cairn's — the key never enters the container. AutoGen would need
+  the same wiring around a heavier multi-process, multi-agent runtime.
+- **It is a single stable MIT dependency.** AutoGen is mid-split across `autogen-core` /
+  `autogen-agentchat`, the "Microsoft Agent Framework" successor, and the AG2 fork; pinning a
+  stable surface is extra work for little benchmark gain today (§3 flags this churn).
+- **It doubles as the optimizer substrate** the roadmap wants (DSPy's own optimizers), so one
+  dependency serves both the peer adapter and the optimizer axis.
+
+The DSPy agent does read-only recon through the gateway, asks a `dspy.Predict` module to name
+the weaknesses it sees, and writes them as findings for the host adapter to collect. It runs
+in one fenced container from a prebuilt image (`make dspy-image`), mirroring Cairn's
+external-container lifecycle. A model or adapter failure degrades to recon-only findings
+rather than failing the run. AutoGen and PentestGPT remain future work; the registry and
+manifest make either a package-install away, with no core edit.
 
 ## Sources
 
