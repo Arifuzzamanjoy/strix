@@ -117,11 +117,22 @@ class Rules:
         if self.llm_cost >= self.config["llm"]["max_budget_usd"]:
             raise BlockedError("model budget reached")
 
-    def add_llm_cost(self, tail: bytes) -> None:
+    def add_llm_cost(self, tail: bytes) -> float | None:
+        """Bill this response against the run's model budget, returning what it cost.
+
+        The cost is returned so the request's log line can carry it. The provider charges per
+        call and reports it here immediately, while its account-wide usage meter lags behind by
+        longer than a short run takes — so a run that reads its spend from that meter can report
+        nothing at all for a cell that really did spend. These figures are the same money,
+        counted where it is actually known.
+        """
         costs = re.findall(rb'"cost"\s*:\s*([0-9.]+(?:[eE][-+]?[0-9]+)?)', tail)
-        if costs:
-            with self._lock:
-                self.llm_cost += float(costs[-1])
+        if not costs:
+            return None
+        cost = float(costs[-1])
+        with self._lock:
+            self.llm_cost += cost
+        return cost
 
 
 def resolve(host: str, port: int, *, allow_private: bool) -> str:
@@ -156,6 +167,9 @@ class Handler(BaseHTTPRequestHandler):
     server: Listener
     timeout = TIMEOUT
     started = False
+    # What this one response cost, once the relay has read it; None until then and for a
+    # target request. Kept per handler instance, which serves a single request.
+    _cost: float | None = None
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         """Silence the default access log."""
@@ -182,6 +196,8 @@ class Handler(BaseHTTPRequestHandler):
             if not self.server.llm:
                 rules.take_slot()
             entry["status"], entry["bytes"] = self._forward(target, body)
+            if self._cost is not None:
+                entry["cost"] = self._cost
             log(event="forwarded", **entry)
         except BlockedError as exc:
             log(event="blocked", reason=str(exc), **entry)
@@ -274,7 +290,7 @@ class Handler(BaseHTTPRequestHandler):
             sent += len(chunk)
             tail = (tail + chunk)[-65536:]
         if self.server.llm:
-            self.server.rules.add_llm_cost(tail)
+            self._cost = self.server.rules.add_llm_cost(tail)
         return response.status, sent
 
 

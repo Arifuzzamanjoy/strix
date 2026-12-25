@@ -150,6 +150,22 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 1 if found else 0
 
 
+def gateway_llm_cost(log: list[dict[str, Any]]) -> float | None:
+    """What this run's model calls cost, as the gateway measured them.
+
+    None when the gateway forwarded model calls but the provider reported no cost for any of
+    them, so a missing figure is never shown as $0.00 spent. A run with no model calls at all
+    costs nothing, which is 0.0 rather than unknown.
+    """
+    llm = [
+        entry for entry in log if entry.get("kind") == "llm" and entry.get("event") == "forwarded"
+    ]
+    if not llm:
+        return 0.0
+    costs = [entry["cost"] for entry in llm if isinstance(entry.get("cost"), (int, float))]
+    return round(sum(costs), 6) if costs else None
+
+
 def apply_budget_cap(scope: Scope, max_budget: float | None) -> Scope:
     """Lower the per-run model budget to ``max_budget`` when that is the tighter limit.
 
@@ -238,6 +254,7 @@ def _guarded_run(
     if spent_before is not None and spent_after is not None:
         key_spend = round(spent_after - spent_before, 6)
     counts = Counter(entry["event"] for entry in log if entry.get("kind") == "target")
+    gateway_spend = gateway_llm_cost(log)
     result: dict[str, Any] = {
         "run_id": run_id,
         "engagement": scope.engagement,
@@ -252,6 +269,10 @@ def _guarded_run(
         "requests": {name: counts[name] for name in ("forwarded", "blocked", "failed")},
         "cost_usd": outcome.cost_usd,
         "key_spend_usd": key_spend,
+        # What the gateway billed for this run's own model calls, summed from the provider's
+        # per-response figure. Unlike key_spend_usd it does not depend on an account-wide meter
+        # catching up, so a short cheap run reports its real cost instead of 0.0.
+        "gateway_spend_usd": gateway_spend,
         "leads": outcome.leads,
         "note": outcome.note,
         "summary": outcome.summary,

@@ -9,6 +9,7 @@ import time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
+import pytest
 from pypdf import PdfReader
 
 import harness.__main__ as runner
@@ -22,8 +23,6 @@ from harness.scope import load_scope
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    import pytest
 
 
 class Stubborn(Framework):
@@ -176,3 +175,24 @@ def test_env_file_sits_between_the_shell_and_the_saved_config(
     assert runner.model_settings() == ("file", "saved", None)
     monkeypatch.setenv("STRIX_LLM", "shell")
     assert runner.model_settings()[0] == "shell"
+
+
+def test_gateway_llm_cost_sums_what_the_provider_charged() -> None:
+    log = [
+        {"kind": "llm", "event": "forwarded", "cost": 0.004},
+        {"kind": "llm", "event": "forwarded", "cost": 0.001},
+        {"kind": "target", "event": "forwarded"},
+        {"kind": "llm", "event": "blocked", "reason": "model budget reached"},
+    ]
+    assert runner.gateway_llm_cost(log) == pytest.approx(0.005)
+
+
+def test_gateway_llm_cost_is_zero_without_model_calls() -> None:
+    # A run that never called the model really did spend nothing.
+    assert runner.gateway_llm_cost([{"kind": "target", "event": "forwarded"}]) == 0.0
+
+
+def test_gateway_llm_cost_is_unknown_when_no_cost_was_reported() -> None:
+    # Calls went out but the provider reported no cost, which must not read as "spent nothing".
+    log = [{"kind": "llm", "event": "forwarded", "status": 200}]
+    assert runner.gateway_llm_cost(log) is None
