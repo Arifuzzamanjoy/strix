@@ -53,6 +53,37 @@ def test_collect_handles_missing_output(tmp_path: Path) -> None:
     assert "no findings" in outcome.note
 
 
+def test_collect_surfaces_a_silently_degraded_model_step(tmp_path: Path) -> None:
+    (tmp_path / dspy_agent.SAVED).write_text(
+        json.dumps(
+            {
+                "findings": [{"title": "exposed document", "severity": "medium"}],
+                "observations": [{"path": "/", "status": 200}],
+                "attacks": [{"key": "a", "method": "GET", "path": "/metrics", "status": 200}],
+                "model": {"attempted": True, "ok": False, "error": "LMConfigurationError: boom"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    outcome = dspy_agent.DspyAgent().collect(SimpleNamespace(run_dir=tmp_path))
+    # The run still proves the catalog, but the note must say the model stage fell back.
+    assert "Model step failed" in outcome.note
+    assert "LMConfigurationError: boom" in outcome.note
+    assert "catalog-only" in outcome.note
+
+
+def test_collect_says_nothing_extra_when_the_model_ran(tmp_path: Path) -> None:
+    for model in ({"attempted": True, "ok": True, "error": None}, {"attempted": False}, None):
+        (tmp_path / dspy_agent.SAVED).write_text(
+            json.dumps(
+                {"findings": [{"title": "x"}], "observations": [], "attacks": [], "model": model}
+            ),
+            encoding="utf-8",
+        )
+        outcome = dspy_agent.DspyAgent().collect(SimpleNamespace(run_dir=tmp_path))
+        assert "Model step failed" not in outcome.note
+
+
 def test_problems_reports_a_missing_image(monkeypatch: pytest.MonkeyPatch) -> None:
     class _Images:
         def get(self, _name: str) -> None:
@@ -79,6 +110,45 @@ def _load_runner() -> Any:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def test_runner_main_records_model_status_in_its_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = _load_runner()
+    monkeypatch.setattr(
+        runner.requests, "get", lambda *_a, **_k: SimpleNamespace(status_code=200, text="ok")
+    )
+    monkeypatch.setattr(runner.requests, "post", lambda *_a, **_k: SimpleNamespace(status_code=200))
+    out = tmp_path / "findings.json"
+    monkeypatch.setenv("TARGET_URL", "http://juice.test:3001")
+    monkeypatch.setenv("AGENT_OUT", str(out))
+    monkeypatch.setenv("AGENT_MOCK", "1")  # no model call: attempted stays False
+    monkeypatch.setenv("AGENT_MODE", "non-invasive")
+    assert runner.main() == 0
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["model"] == {"attempted": False, "ok": False, "error": None}
+
+
+def test_runner_lm_params_match_reasoning_and_plain_models() -> None:
+    runner = _load_runner()
+    # A reasoning model (classified by the final segment, as DSPy does) must get temperature
+    # 1.0 and a >=16k token budget, or dspy.LM raises at construction and the model stage is
+    # lost. The model id the agent passes keeps its provider path (deepseek/..., openai/...).
+    for name in ("openai/gpt-5-mini", "openai/o3-mini", "qwen/o1-preview"):
+        assert runner.is_reasoning_model(name) is True
+        params = runner.lm_params(name)
+        assert params["temperature"] == 1.0
+        assert isinstance(params["max_tokens"], int) and params["max_tokens"] >= 16000
+    # A plain chat model stays deterministic (temperature 0) with room for the two JSON lists.
+    for name in ("deepseek/deepseek-v4.1-flash", "openai/gpt-4o-mini", "qwen/qwen4-35b-a3b"):
+        assert runner.is_reasoning_model(name) is False
+        params = runner.lm_params(name)
+        assert params["temperature"] == 0.0
+        assert isinstance(params["max_tokens"], int) and params["max_tokens"] > 900
+    # Both force the Chat Completions API, never the Responses API the gateway refuses.
+    assert runner.lm_params("openai/gpt-4o-mini")["model_type"] == "chat"
+    assert runner.lm_params("openai/gpt-5-mini")["model_type"] == "chat"
 
 
 def test_runner_parse_findings_json_and_freeform() -> None:

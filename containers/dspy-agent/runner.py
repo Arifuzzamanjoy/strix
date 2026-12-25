@@ -120,6 +120,36 @@ def catalog_for(mode: str) -> tuple[tuple[str, str, str, dict[str, str] | None],
     return GET_ATTACKS + (POST_ATTACKS if mode == "active" else ())
 
 
+# OpenAI reasoning models (o-series, gpt-5 family) reject temperature != 1 and need a large
+# token budget. DSPy enforces both when dspy.LM is constructed — it classifies by the segment
+# after the last slash, lowercased — so the wrong parameters make the whole model stage raise
+# before a single request and the run silently drops to the catalog floor.
+REASONING_PREFIXES = ("o1", "o3", "o4", "gpt-5")
+# Non-reasoning models run at temperature 0 for a reproducible score, with room for the two
+# JSON lists the Assess signature emits (900 tokens truncated them, which parsed as empty).
+DEFAULT_MAX_TOKENS = 4000
+REASONING_MAX_TOKENS = 16000
+
+
+def is_reasoning_model(model: str) -> bool:
+    """Whether DSPy will treat this model as an OpenAI reasoning model (by its final segment)."""
+    name = model.rsplit("/", 1)[-1].lower()
+    return name.startswith(REASONING_PREFIXES)
+
+
+def lm_params(model: str) -> dict[str, object]:
+    """dspy.LM keyword arguments matched to the model.
+
+    ``model_type="chat"`` forces the Chat Completions API: DSPy 3.x otherwise defaults OpenAI
+    models to the Responses API (/responses), which the gateway's LLM route does not allow.
+    A reasoning model gets temperature 1.0 and a 16k token budget (what DSPy requires of it);
+    everything else gets temperature 0 and enough tokens that the output is not truncated.
+    """
+    if is_reasoning_model(model):
+        return {"model_type": "chat", "temperature": 1.0, "max_tokens": REASONING_MAX_TOKENS}
+    return {"model_type": "chat", "temperature": 0.0, "max_tokens": DEFAULT_MAX_TOKENS}
+
+
 def observe(base: str, paths: tuple[str, ...], budget: int) -> list[dict[str, object]]:
     seen: list[dict[str, object]] = []
     for path in paths[: max(0, budget)]:
@@ -257,11 +287,7 @@ def assess(
         f"openai/{model}",
         api_base=api_base,
         api_key="set-by-gateway",  # the gateway swaps in the real key
-        # Force the Chat Completions API: DSPy 3.x otherwise defaults OpenAI models to the
-        # Responses API (/responses), which the gateway's LLM route does not allow.
-        model_type="chat",
-        max_tokens=900,
-        temperature=0,
+        **lm_params(model),
     )
     dspy.configure(lm=lm)
 
@@ -317,7 +343,13 @@ def main() -> int:
     remaining = max(0, remaining - len(results))
     findings = attack_findings(results)
 
+    # The model stage is scored on the catalog floor if it fails, so a failure is otherwise
+    # invisible: the run still reports ~10 proven and looks healthy. Record whether it was
+    # attempted and how it went, so the host adapter can surface a silent degrade in the
+    # results instead of leaving it buried in the container log.
+    model: dict[str, object] = {"attempted": False, "ok": False, "error": None}
     if os.environ.get("AGENT_MOCK") != "1":
+        model["attempted"] = True
         try:
             attempted = json.dumps([{"method": m, "path": p} for _k, m, p, _b in attacks])
             weaknesses, extra = assess(
@@ -334,10 +366,13 @@ def main() -> int:
                 extra_results = exploit(base, proposed, len(proposed))
                 results += extra_results
                 findings += attack_findings(extra_results)
+            model["ok"] = True
         except Exception as exc:
-            # Any model or adapter failure (unreachable route, empty/unparseable response)
-            # leaves the catalog's own findings in place, so the run still reports and proves.
-            sys.stderr.write(f"dspy-agent: model step failed ({type(exc).__name__}: {exc})\n")
+            # Any model or adapter failure (unreachable route, empty/unparseable response,
+            # a model DSPy rejects at construction) leaves the catalog's own findings in
+            # place, so the run still reports and proves.
+            model["error"] = f"{type(exc).__name__}: {exc}"
+            sys.stderr.write(f"dspy-agent: model step failed ({model['error']})\n")
 
     findings = _dedupe(findings)
     if not findings:
@@ -346,12 +381,20 @@ def main() -> int:
     out_path = Path(out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(
-        json.dumps({"findings": findings, "observations": observations, "attacks": results}),
+        json.dumps(
+            {
+                "findings": findings,
+                "observations": observations,
+                "attacks": results,
+                "model": model,
+            }
+        ),
         encoding="utf-8",
     )
+    degraded = "" if not (model["attempted"] and not model["ok"]) else " (model step failed)"
     sys.stdout.write(
         f"dspy-agent: {len(findings)} findings, {len(results)} attacks, "
-        f"{len(observations)} recon requests\n"
+        f"{len(observations)} recon requests{degraded}\n"
     )
     return 0
 

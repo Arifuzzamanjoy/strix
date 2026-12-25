@@ -127,6 +127,7 @@ class DspyAgent(Framework):
             if data
             else "DSPy agent wrote no findings."
         )
+        note += _model_note(data.get("model"))
         summary = {"technical_analysis": _format(findings)} if findings else {}
         return Outcome(summary=summary, findings=findings, leads=len(findings), note=note)
 
@@ -146,6 +147,16 @@ def _copy_out(container: Any, destination: Path) -> None:
     except (tarfile.TarError, OSError, IndexError):
         return
     destination.write_bytes(content)
+
+
+def _model_note(model: Any) -> str:
+    """Flag a silently-degraded run: the model stage was attempted but failed, so the findings
+    are the deterministic catalog floor only. Said plainly in the note so a reader does not
+    mistake a fallback for a healthy model run."""
+    if not isinstance(model, dict) or not model.get("attempted") or model.get("ok"):
+        return ""
+    error = model.get("error") or "unknown error"
+    return f" Model step failed ({error}); catalog-only fallback, not a full model run."
 
 
 def _read_findings(path: Path) -> dict[str, Any]:

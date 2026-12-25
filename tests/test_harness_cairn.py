@@ -37,6 +37,47 @@ def test_count_leads_follows_enumeration_not_fact_count() -> None:
     assert cairn.count_leads([]) == 0
 
 
+class _FakeDispatcher:
+    """Stands in for the dispatcher subprocess: poll() returns its exit code, or None if up."""
+
+    def __init__(self, code: int | None) -> None:
+        self._code = code
+
+    def poll(self) -> int | None:
+        return self._code
+
+
+def _cairn_poll(status: str, dispatcher: _FakeDispatcher | None) -> int | None:
+    agent = cairn.Cairn()
+    agent._dispatcher = dispatcher
+    agent._project = {"project": {"id": "p1", "status": status}, "facts": []}
+    agent._refresh = lambda: None  # type: ignore[method-assign]  # don't hit the network
+    return agent.poll()
+
+
+def test_poll_running_project_reports_done_only_when_completed() -> None:
+    # Dispatcher still up (poll None): not done until the project reports completed.
+    assert _cairn_poll("running", _FakeDispatcher(None)) is None
+    assert _cairn_poll("completed", _FakeDispatcher(None)) == 0
+
+
+def test_poll_clean_dispatcher_exit_after_completion_is_success() -> None:
+    # The regression: a dispatcher that exits 0 as the project completes must read as success,
+    # not be turned into an error by "code or 1".
+    assert _cairn_poll("completed", _FakeDispatcher(0)) == 0
+
+
+def test_poll_dispatcher_death_before_completion_is_an_error() -> None:
+    # Exiting before the project completes is a real failure, and a bare exit keeps rc 1.
+    assert _cairn_poll("running", _FakeDispatcher(0)) == 1
+    assert _cairn_poll("running", _FakeDispatcher(2)) == 2
+
+
+def test_poll_without_a_dispatcher_is_an_error() -> None:
+    agent = cairn.Cairn()
+    assert agent.poll() == 1
+
+
 def test_referenced_paths_picks_output_paths_not_target_urls() -> None:
     project = {
         "facts": [

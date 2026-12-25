@@ -218,10 +218,15 @@ class Cairn(Framework):
     def poll(self) -> int | None:
         if self._dispatcher is None:
             return 1
-        if (code := self._dispatcher.poll()) is not None:
-            return code or 1
+        code = self._dispatcher.poll()
         self._refresh()
-        return 0 if self._project["project"]["status"] == "completed" else None
+        completed = self._project["project"]["status"] == "completed"
+        if code is not None:
+            # The dispatcher exited. If the project already completed this is a normal end, so
+            # a clean exit (code 0) must not be reported as an error; only an exit before the
+            # project completes is a failure.
+            return 0 if completed else (code or 1)
+        return 0 if completed else None
 
     def _refresh(self) -> None:
         url = f"{self._api}/projects/{self._project['project']['id']}"
