@@ -1,399 +1,164 @@
-<p align="center">
-  <a href="https://strix.ai/">
-    <img src="https://github.com/usestrix/.github/raw/main/imgs/cover.png" alt="Strix Banner" width="100%">
-  </a>
-</p>
+# Autonomous pentest benchmark — Strix · Cairn · DSPy
 
-<div align="center">
+A fenced, reproducible benchmark that runs several autonomous penetration-testing
+frameworks against one shared target under identical limits, and scores them by the flaws
+the target itself confirms — not by what each agent claims.
 
-# Strix
-
-### The open-source AI pentesting tool. Autonomous AI hackers that find and fix your app’s vulnerabilities.
-
-<br/>
-
-
-<a href="https://docs.strix.ai"><img src="https://img.shields.io/badge/Docs-docs.strix.ai-2b9246?style=for-the-badge&logo=gitbook&logoColor=white" alt="Docs"></a>
-<a href="https://strix.ai"><img src="https://img.shields.io/badge/Website-strix.ai-f0f0f0?style=for-the-badge&logoColor=000000" alt="Website"></a>
-[![](https://dcbadge.limes.pink/api/server/strix-ai)](https://discord.gg/strix-ai)
-
-<a href="https://app.strix.ai?utm_source=github&utm_medium=readme&utm_content=badge_cloud"><img src="https://img.shields.io/badge/Strix%20Cloud-app.strix.ai-2b9246?style=for-the-badge&logoColor=white" alt="Strix Cloud"></a>
-<a href="https://strix.ai/demo?utm_source=github&utm_medium=readme&utm_content=badge_demo"><img src="https://img.shields.io/badge/Try%20Strix%20Enterprise-555555?style=for-the-badge&logoColor=white" alt="Try Strix Enterprise"></a>
-
-<a href="https://github.com/usestrix/strix"><img src="https://img.shields.io/github/stars/usestrix/strix?style=flat-square" alt="GitHub Stars"></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-3b82f6?style=flat-square" alt="License"></a>
-<a href="https://pypi.org/project/strix-agent/"><img src="https://img.shields.io/pypi/v/strix-agent?style=flat-square" alt="PyPI Version"></a>
 
-
-<a href="https://discord.gg/strix-ai"><img src="https://github.com/usestrix/.github/raw/main/imgs/Discord.png" height="40" alt="Join Discord"></a>
-<a href="https://x.com/strix_ai"><img src="https://github.com/usestrix/.github/raw/main/imgs/X.png" height="40" alt="Follow on X"></a>
-
-
-<a href="https://trendshift.io/repositories/15362?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-15362" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/15362/weekly" alt="usestrix%2Fstrix | Trendshift" width="250" height="55"/></a>
-<a href="https://trendshift.io/repositories/15362" target="_blank"><img src="https://trendshift.io/api/badge/repositories/15362" alt="usestrix/strix | Trendshift" width="250" height="55"/></a>
-
-</div>
-
-
-> [!TIP]
-> **New!** Strix integrates seamlessly with GitHub Actions and CI/CD pipelines. Automatically scan for vulnerabilities on every pull request and block insecure code before it reaches production - [Get started with no setup required](https://app.strix.ai?utm_source=github&utm_medium=readme&utm_content=tip_ci).
+> A fork of **[usestrix/strix](https://github.com/usestrix/strix)** (Apache-2.0). The Strix
+> engine is kept intact and is the default framework under test; this fork adds a benchmark
+> harness around it so Strix, [Cairn](https://github.com/oritera/Cairn) and a DSPy-based
+> agent can be compared head to head. Credit and the Apache-2.0 notice for the engine stay
+> with the upstream project — see [Credit and licensing](#credit-and-licensing).
 
 ---
 
+## What this is
 
-## Strix Overview
+The repository is two things that stay cleanly separated:
 
-Strix are autonomous AI penetration testing agents that act just like real hackers - they run your code dynamically, find vulnerabilities, and validate them through actual proofs-of-concept. Built for developers and security teams who need fast, accurate security testing without the overhead of manual pentesting or the false positives of static analysis tools.
+- **The Strix engine** (`strix/`) — the upstream open-source AI pentesting agent, unchanged.
+  It is the default framework in the benchmark and is still usable on its own (see
+  [The Strix engine](#the-strix-engine)).
+- **The benchmark harness** (`harness/`) — a thin layer that runs *any* supported framework
+  against a local, deliberately-vulnerable target (OWASP Juice Shop) behind a network
+  **fence**, under one **scope** (budget, time, request and resource caps), and writes one
+  results table. It is what turns "Strix alone" into a level, multi-framework comparison.
 
-**Key Capabilities:**
+Every framework runs the same way: inside the fence, reaching the target only through a
+gateway, capped by the same scope, and scored by the same target-side oracle. The only
+outbound calls are to your chosen LLM.
 
-- **Full pentesting toolkit** - reconnaissance, exploitation, and validation out of the box
-- **Multi-agent orchestration** - teams of AI pentesters that collaborate and scale
-- **Real exploit validation** - working PoCs, not false positives like legacy vulnerability scanners
-- **Developer‑first CLI** - actionable findings with remediation guidance
-- **Auto‑fix & reporting** - generate patches and compliance-ready pentest reports
+## Supported frameworks
 
+| Framework | What it is | Plugs in as | Licence | Where the code lives |
+|---|---|---|---|---|
+| **Strix** | The upstream AI pentest engine (this repo) | peer, built-in | Apache-2.0 | `strix/` |
+| **Cairn** | A separate autonomous pentest agent | peer, **external** | AGPL-3.0 | not vendored — fetched/built separately |
+| **DSPy agent** | A small pentest agent authored on [DSPy](https://github.com/stanfordnlp/dspy) | peer, built-in | MIT | `containers/dspy-agent/` + `harness/frameworks/dspy_agent.py` |
 
-<br>
+Cairn is **external on purpose**: its AGPL-3.0 code is never copied into this repository. The
+adapter shells out to a separately-installed copy and a prebuilt worker image, and refuses to
+run (with a clear message) if neither is present. The DSPy agent runs from its own small
+image on the fence, the same way.
 
+An **optimizer seam** (`harness/optimize.py`) is also in place: an `Optimizer` protocol and a
+minimal textual-gradient optimizer that can tune a framework's instruction across the
+benchmark's `repeats`, scored by the same proven-flaw count. It is a new axis (can tuning
+raise the proven count?), not another agent.
 
-<div align="center">
-  <a href="https://strix.ai">
-    <img src=".github/screenshot.png" alt="Strix Demo" width="1000" style="border-radius: 16px;">
-  </a>
-</div>
+### Adding a framework
 
+A framework is one adapter class plus a declared manifest. Implement `harness.frameworks`'s
+`Framework` lifecycle (`problems` / `start` / `poll` / `collect`), give it a `Manifest`
+(name, kind, licence, whether it is external, whether it is commercial-use-safe), and either
+list it in `_BUILTIN` or register it from another package through the
+`strix_harness.frameworks` entry-point group — built-ins win on a name clash, so a packaged
+adapter can never shadow Strix or Cairn. A research-only (`commercial_ok=False`) framework
+stays off unless the operator passes `--allow-noncommercial`. The full design — manifests,
+the registry, the scoring seam and the licensing rules — is in
+[`ARCHITECTURE.md`](ARCHITECTURE.md).
 
-## Use Cases
+## Scoring: proven vs. unproven
 
-- **Application Security Testing** - Detect and validate critical vulnerabilities in your applications
-- **Rapid Penetration Testing** - Get penetration tests done in hours, not weeks, with compliance reports
-- **Bug Bounty Automation** - Automate bug bounty research and generate PoCs for faster reporting
-- **CI/CD Integration** - Run tests in CI/CD to block vulnerabilities before reaching production
+The benchmark fills two columns automatically, and keeps them honest by separating ground
+truth from self-report:
 
-## Guarded runs in this fork
+- **Proven flaws** come from the **target itself**. With a fresh target per cell, the harness
+  brings up a brand-new Juice Shop (nothing solved), runs the framework, then diffs Juice
+  Shop's own `GET /api/Challenges` record and counts the challenges that flipped to solved
+  during the run. The app sets those flags when a real attack lands, so the count can't be
+  faked and the rule is identical for every framework.
+- **Unproven suspicions** are each adapter's own count of claimed weaknesses — Strix from its
+  SARIF, Cairn from its facts, the DSPy agent from what its module writes. Each adapter
+  reports its own number; the benchmark does no per-framework parsing.
 
-This fork adds a runner that keeps Strix or Cairn inside an approved scope, testing window and hour cap, behind a network fence. Set it up with `bash setup.sh`, then follow [harness/README.md](harness/README.md).
+A single run is noisy, so raise `repeats` and read the spread, not one number. The full
+scoring rules are in [`BENCHMARK.md`](BENCHMARK.md#7-results).
 
-To compare frameworks and models on a local target in a few commands, see the reproducible benchmark in [BENCHMARK.md](BENCHMARK.md).
+## Quick start (the benchmark)
 
-## 🚀 Quick Start
-
-**Prerequisites:**
-- Docker (running)
-- An LLM API key from any [supported provider](https://docs.strix.ai/llm-providers/overview) (OpenAI, Anthropic, Google, etc.)
-
-### Installation & First Scan
+Requires Linux with a Docker daemon you control (a real VM — the fence needs Docker's bridge
+networking), Python 3.12+, [uv](https://docs.astral.sh/uv/), and an OpenRouter key with a
+little credit. [`BENCHMARK.md`](BENCHMARK.md) is the full, copy-pasteable walkthrough; in
+short:
 
 ```bash
-# Install Strix
+uv sync                                   # install Python deps
+cp example.env .env                        # add STRIX_LLM + LLM_API_KEY (never committed)
+
+make juice-shop                            # bring up the local target
+make dspy-image                            # build the DSPy agent image
+bash setup.sh --with-cairn                 # fetch Cairn + a worker image (optional)
+
+uv run --no-sync python -m harness verify-fence   # confirm the fence holds
+
+cp bench.example.json bench.json           # list frameworks × models to run
+cp scope-bench.example.json scope-bench.json
+make bench-dry                             # check limits only, no spend
+make bench                                 # run the grid, write RESULTS.md
+```
+
+The harness reads your key's real spend before each run and caps it at whatever the grid
+budget has left, so the total stays within `budget_usd`. Results land in
+`pentest_runs/benchmark-<timestamp>/` as `RESULTS.md`, `results.csv/json` and `rows.jsonl`.
+
+The harness internals (fence, scope, gateway, adapters) are documented in
+[`harness/README.md`](harness/README.md).
+
+## The Strix engine
+
+Strix is the upstream project this repo is forked from: autonomous AI penetration-testing
+agents that run your code dynamically, find vulnerabilities and validate them with real
+proofs-of-concept. It is the default framework in the benchmark and runs on its own, too:
+
+```bash
+# install and run a scan (see the upstream docs for the full CLI)
 curl -sSL https://strix.ai/install | bash
-
-# Configure your AI provider
-export STRIX_LLM="vercel_ai_gateway/zai/glm-5.3"   # Vercel AI Gateway
-# export STRIX_LLM="openrouter/z-ai/glm-5.3"       # OpenRouter
+export STRIX_LLM="openrouter/z-ai/glm-5.3"
 export LLM_API_KEY="your-api-key"
-
-# Run your first security assessment
 strix --target ./app-directory
 ```
 
-> [!NOTE]
-> First run automatically pulls the sandbox Docker image. Results are saved to `strix_runs/<run-name>`
-
-### Updating
-
-```bash
-# Self-update the standalone binary to the latest release
-strix --update
-
-# ...or re-run the installer
-curl -sSL https://strix.ai/install | bash
-```
-
-Installed with pipx, uv, or pip? `strix --update` prints the matching upgrade command instead (`pipx upgrade strix-agent`, `uv tool upgrade strix-agent`, `pip install --upgrade strix-agent`). Strix also shows a notice with the right command when a new version is available.
-
----
-
-## Ways to Run Strix
-
-- **Open Source** - free, runs locally with Docker and your own LLM key. [Quick Start](https://docs.strix.ai/quickstart)
-- **Strix Cloud** - no setup, validated findings, one-click autofix, and PR reviews. [Run a pentest →](https://app.strix.ai?intent=pentest&utm_source=github&utm_medium=readme&utm_content=table_cloud)
-- **Enterprise** - SSO, compliance-ready reports, VPC or self-hosted deployment. [Try Strix Enterprise →](https://strix.ai/demo?utm_source=github&utm_medium=readme&utm_content=table_demo)
-
----
-
-## ☁️ Strix Cloud
-
-Try the Strix full-stack penetration testing platform at **[app.strix.ai](https://app.strix.ai?utm_source=github&utm_medium=readme&utm_content=cloud_heading)** - sign up for free, connect your repos and domains, and launch a pentest in minutes.
-
-- **Validated findings with PoCs** - every vulnerability includes a working proof-of-concept exploit and reproduction steps
-- **One-click autofix** - AI-generated security patches as ready-to-merge pull requests
-- **Continuous pentesting** - always-on vulnerability scanning that keeps pace with your deployments
-- **DevSecOps integrations** - GitHub, GitLab, Bitbucket, Slack, Jira, Linear, and CI/CD pipelines
-- **Continuous learning** - AI that builds on past findings, adapts to your codebase, and reduces false positives over time
-
-[**Run a pentest →**](https://app.strix.ai?intent=pentest&utm_source=github&utm_medium=readme&utm_content=cloud_cta)
-
-## 🏢 Enterprise
-
-Get the same Strix experience with enterprise-grade controls: SSO (SAML/OIDC), custom compliance-ready penetration testing reports (SOC 2, ISO 27001, PCI DSS), dedicated support and SLA, custom deployment options (VPC or self-hosted), BYOK model support, and tailored AI pentesting agents optimized for your environment.
-
-[**Try Strix Enterprise →**](https://strix.ai/demo?utm_source=github&utm_medium=readme&utm_content=enterprise_cta)
-
----
-
-## 🤖 Use Strix from Your Coding Agent
-
-Strix is agent-ready. Give Claude Code, Cursor, Codex, or any [SKILL.md-compatible](https://agentskills.io) agent the ability to run pentests, fix findings, and set up CI scanning:
-
-```bash
-npx skills add usestrix/strix
-```
-
-This installs nine skills for running pentests, fixing findings, and CI scanning, against code, web apps, APIs, and the OWASP Top 10. Agents can use the local CLI or the managed cloud with the same engine.
-
-See [`AGENTS.md`](AGENTS.md) for the quick reference, [docs.strix.ai/llms.txt](https://docs.strix.ai/llms.txt) for the CLI, and [docs.app.strix.ai](https://docs.app.strix.ai) for the API.
-
----
-
-## ✨ Features
-
-### Agentic Pentesting Tools
-
-Strix agents come equipped with a comprehensive offensive security toolkit - the same tools used by professional penetration testers and ethical hackers:
-
-- **HTTP Interception Proxy** - Full request/response manipulation and analysis with Caido
-- **Browser Exploitation** - Automated browser for testing XSS, CSRF, clickjacking, and auth bypass flows
-- **Shell & Command Execution** - Interactive terminal for exploit development and post-exploitation
-- **Custom Exploit Runtime** - Python sandbox for writing and validating proof-of-concept exploits
-- **Reconnaissance & OSINT** - Automated attack surface mapping, subdomain enumeration, and fingerprinting
-- **Static & Dynamic Code Analysis** - SAST + DAST capabilities for comprehensive application security testing
-- **Vulnerability Knowledge Base** - Structured findings with CVSS scoring and OWASP classification
-
-### Comprehensive Vulnerability Scanner
-
-Strix identifies, validates, and exploits a wide range of security vulnerabilities across the OWASP Top 10 and beyond:
-
-- **Broken Access Control** - IDOR, privilege escalation, auth bypass
-- **Injection Attacks** - SQL injection, NoSQL injection, OS command injection, SSTI
-- **Server-Side Vulnerabilities** - SSRF, XXE, insecure deserialization, RCE
-- **Client-Side Attacks** - XSS (stored/reflected/DOM), prototype pollution, CSRF
-- **Business Logic Flaws** - Race conditions, payment manipulation, workflow bypass
-- **Authentication & Session** - JWT attacks, session fixation, credential stuffing vectors
-- **Infrastructure & Cloud** - Misconfigurations, exposed services, cloud security issues
-- **API Security** - Broken authentication, mass assignment, rate limiting bypass
-
-### Graph of Agents (Multi-Agent Pentesting)
-
-Advanced multi-agent orchestration for comprehensive automated penetration testing:
-
-- **Distributed Pentesting** - Specialized AI agents for recon, exploitation, and post-exploitation
-- **Scalable Security Testing** - Parallel execution across multiple targets for fast, comprehensive coverage
-- **Dynamic Coordination** - Agents share discoveries, chain vulnerabilities, and collaborate like a red team
-
----
-
-## 🖥️ Local Web Viewer
-
-Every scan writes its results to disk as it runs. Bring them up in a local dashboard with a single command:
-
-```bash
-# Open the most recent run
-strix view
-
-# ...or open a specific run by name
-strix view my-run-name
-
-# Expose the viewer on all IPv4 interfaces at a fixed port
-strix view --host 0.0.0.0 --port 8080 --no-open
-```
-
-The dashboard shows the findings, a live map of the agent team, and past runs. Nothing leaves your machine, and the UI ships prebuilt. `strix view` binds to `127.0.0.1` and prints a tokened link that grants access to the run, so share it carefully.
-
-See the [viewer documentation](https://docs.strix.ai/usage/viewer) for the options and for reaching the viewer from another machine.
-
----
-
-## Usage Examples
-
-### Basic Usage
-
-```bash
-# Scan a local codebase
-strix --target ./app-directory
-
-# Security review of a GitHub repository
-strix --target https://github.com/org/repo
-
-# Black-box web application assessment
-strix --target https://your-app.com
-```
-
-### API Testing (OpenAPI / Swagger / Postman)
-
-Point Strix at an API contract and it tests every declared endpoint instead of
-having to discover them by crawling. Pair the spec with the live base URL so the
-agent knows where to send traffic:
-
-```bash
-# OpenAPI / Swagger file, Postman export, or a live collection by id
-strix --target ./openapi.yaml --target https://api.your-app.com
-strix --target postman://<collection-uuid> --target https://api.your-app.com
-```
-
-
-### Advanced Testing Scenarios
-
-```bash
-# Grey-box authenticated testing
-strix --target https://your-app.com --instruction "Perform authenticated testing using credentials: user:pass"
-
-# Multi-target testing (source code + deployed app)
-strix -t https://github.com/org/app -t https://your-app.com
-
-# Targets from a file, one target per non-empty, non-comment line
-strix --target-list ./targets.txt
-```
-
-See the [CLI reference](https://docs.strix.ai/usage/cli) for every option, including scan modes, diff scope, instruction files, and budgets.
-
-### Headless Mode
-
-Run Strix programmatically without interactive UI using the `-n/--non-interactive` flag - perfect for servers and automated jobs. The CLI prints real-time vulnerability findings and the final report before exiting. Exits with non-zero code when vulnerabilities are found.
-
-```bash
-strix -n --target https://your-app.com
-```
-
-### CI/CD (GitHub Actions)
-
-Strix can be added to your pipeline to run a security test on pull requests with a lightweight GitHub Actions workflow:
-
-```yaml
-name: strix-penetration-test
-
-on:
-  pull_request:
-
-jobs:
-  security-scan:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-
-      - name: Install Strix
-        run: curl -sSL https://strix.ai/install | bash
-
-      - name: Run Strix
-        env:
-          STRIX_LLM: ${{ secrets.STRIX_LLM }}
-          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
-
-        run: strix -n -t ./ --scan-mode quick
-```
-
-> [!TIP]
-> In CI pull request runs, Strix automatically scopes quick reviews to changed files, which is why the
-> checkout above fetches full history. See the
-> [CI/CD documentation](https://docs.strix.ai/integrations/github-actions) for the details.
-
-### Configuration
-
-```bash
-export STRIX_LLM="vercel_ai_gateway/zai/glm-5.3"   # Vercel AI Gateway
-# export STRIX_LLM="openrouter/z-ai/glm-5.3"       # OpenRouter
-export LLM_API_KEY="your-api-key"
-
-# Optional
-export LLM_API_BASE="your-api-base-url"  # if using a local model, e.g. Ollama, LMStudio
-```
-
-> [!NOTE]
-> Strix automatically saves your configuration to `~/.strix/cli-config.json`, so you don't have to re-enter it on every run.
-> See the [configuration reference](https://docs.strix.ai/advanced/configuration) for every environment variable.
-
-#### Sign in with a ChatGPT subscription
-
-Instead of a metered API key, you can run Strix on your ChatGPT Plus/Pro subscription:
-
-```bash
-strix auth login chatgpt             # sign in with your ChatGPT account
-export STRIX_LLM="chatgpt/gpt-5.4"   # chatgpt/<model> runs on the subscription
-strix auth status                    # show the active sign-in, or logout to forget it
-```
-
-#### Use the managed platform: `strix cloud`
-
-Run scans on [app.strix.ai](https://app.strix.ai) from the terminal, without Docker or an LLM key:
-
-```bash
-strix cloud login                                  # browser sign-in, one credential per install
-strix cloud scans start --source . --yes --wait    # scan local code, approving the upload
-strix cloud scans start --engagement-type live_test --domain-ids <uuid> --wait
-strix cloud vulns list --severity critical
-```
-
-Every [REST API](https://docs.app.strix.ai) operation has a matching `strix cloud <resource> <verb>` command. Run `strix cloud` to list the resources, and add `help` to a resource to list its verbs. Output is JSON when stdout is not a terminal or when you pass `--json`. Binary downloads are the exception: redirect the raw bytes, or combine `--output FILE --json` for download metadata.
-
-See the [cloud CLI documentation](https://docs.strix.ai/cloud/cli) for scopes, workspaces, billing, and source-upload options.
-
-#### Connect your own MCP servers
-
-Strix can connect to Model Context Protocol (MCP) servers you list and expose their tools to the agent during a run. Create `~/.strix/mcp-servers.json` with a JSON list of local `stdio` servers or remote `http` servers:
-
-```json
-[
-  {
-    "name": "github",
-    "transport": "http",
-    "url": "https://api.githubcopilot.com/mcp/",
-    "auth": { "kind": "bearer", "token": "your-token" },
-    "allowed_tools": ["list_issues"]
-  }
-]
-```
-
-Each server's tools are namespaced by `name`, for example `github_list_issues`. See the [MCP documentation](https://docs.strix.ai/integrations/mcp) for the full schema, tool filtering, and `stdio` servers.
-
-**Recommended models for best results:**
-
-- [Z.ai GLM-5.3 on Vercel AI Gateway](https://vercel.com/ai-gateway/models/glm-5.3) - `vercel_ai_gateway/zai/glm-5.3` (recommended)
-- [Z.ai GLM-5.3 on OpenRouter](https://openrouter.ai/z-ai/glm-5.3) - `openrouter/z-ai/glm-5.3` (recommended)
-- [DeepSeek V4.1 Flash on OpenRouter](https://openrouter.ai/deepseek/deepseek-v4.1-flash-1017) - `openrouter/deepseek/deepseek-v4.1-flash-1017`
-- [OpenAI GPT-6.1 Sol](https://openai.com/api/) - `openai/gpt-6.1-sol` (needs [Daybreak](https://openai.com/daybreak/) access)
-- [Anthropic Claude Opus 5.5](https://claude.com/platform/api) - `anthropic/claude-opus-5-5` (needs [CVP](https://support.claude.com/en/articles/14604842-cyber-verification-program) access)
-- [Google Gemini 4 Argon](https://cloud.google.com/vertex-ai) - `vertex_ai/gemini-4-argon` (needs [Fairwind](https://deepmind.google/fairwind-program/) access)
-- [DeepSeek V4 Pro](https://platform.deepseek.com) - `deepseek/deepseek-v4-pro`
-- [Moonshot Kimi K3.1 Pro](https://platform.kimi.ai) - `moonshot/kimi-k3.1-pro`
-
-See the [LLM Providers documentation](https://docs.strix.ai/llm-providers/overview) for all supported providers including Vertex AI, Bedrock, Azure, and local models.
+Its toolkit covers an HTTP interception proxy, browser exploitation, a sandboxed exploit
+runtime, recon/OSINT, SAST+DAST, a structured vulnerability knowledge base, and multi-agent
+orchestration across the OWASP Top 10 and beyond. Every run writes to disk and can be opened
+in a local dashboard with `strix view`. For the complete CLI, scan modes, CI/CD integration,
+the managed `strix cloud` platform and supported models, see the upstream documentation at
+**[docs.strix.ai](https://docs.strix.ai)** and the agent quick reference in
+[`AGENTS.md`](AGENTS.md).
 
 ## Documentation
 
-Full documentation is available at **[docs.strix.ai](https://docs.strix.ai)** - including detailed guides for usage, CI/CD integrations, skills, and advanced configuration.
+- [`BENCHMARK.md`](BENCHMARK.md) — end-to-end benchmark quickstart, configuration and scoring.
+- [`ARCHITECTURE.md`](ARCHITECTURE.md) — the adapter registry, manifests, scoring seam,
+  optimizer seam and licensing design, plus how to add a framework.
+- [`harness/README.md`](harness/README.md) — the guarded runner and the fence internals.
+- [`AGENTS.md`](AGENTS.md) — using and contributing to the Strix engine from a coding agent.
+- [docs.strix.ai](https://docs.strix.ai) — the upstream Strix documentation.
 
-## Contributing
+## Credit and licensing
 
-We welcome contributions of code, docs, and new skills - check out our [Contributing Guide](https://docs.strix.ai/contributing) to get started or open a [pull request](https://github.com/usestrix/strix/pulls)/[issue](https://github.com/usestrix/strix/issues).
+This project is a fork of **[usestrix/strix](https://github.com/usestrix/strix)** and the
+Strix engine remains the work of its authors, used here under the **Apache License 2.0** (see
+[`LICENSE`](LICENSE)). The benchmark harness added by this fork is released under the same
+Apache-2.0 licence.
 
-## Join Our Community
+- **Strix** — Apache-2.0 (upstream `usestrix/strix`).
+- **Cairn** — AGPL-3.0, external; its source is never vendored here, only shelled out to.
+- **DSPy agent** — MIT (built on [DSPy](https://github.com/stanfordnlp/dspy)).
 
-Have questions? Found a bug? Want to contribute? **[Join our Discord!](https://discord.gg/strix-ai)**
-
-## Support the Project
-
-**Love Strix?** Give us a ⭐ on GitHub!
-
-## Acknowledgements
-
-Strix builds on the incredible work of open-source projects like [LiteLLM](https://github.com/BerriAI/litellm), [Caido](https://github.com/caido/caido), [Nuclei](https://github.com/projectdiscovery/nuclei), [Playwright](https://github.com/microsoft/playwright), and [Bubble Tea](https://github.com/charmbracelet/bubbletea). Huge thanks to their maintainers!
-
+The Strix engine builds on the open-source work of
+[LiteLLM](https://github.com/BerriAI/litellm), [Caido](https://github.com/caido/caido),
+[Nuclei](https://github.com/projectdiscovery/nuclei),
+[Playwright](https://github.com/microsoft/playwright) and
+[Bubble Tea](https://github.com/charmbracelet/bubbletea) — thanks to their maintainers.
 
 > [!WARNING]
-> **Authorized use only.** Strix actively tests the targets you point it at, so only run it against systems you own or have **explicit, written permission** to test, and stay within the agreed scope. Unauthorized testing is illegal in most jurisdictions.
-> You alone are responsible for obtaining authorization and complying with the law. Strix is provided "as is" with no warranty or liability for misuse.
-
-</div>
+> **Authorized use only.** This benchmark actively attacks the target you point it at. The
+> bundled target (OWASP Juice Shop) is meant to be run locally on a host you control; only
+> ever point a framework at systems you own or have **explicit, written permission** to test,
+> and stay within the agreed scope. Unauthorized testing is illegal in most jurisdictions.
+> You alone are responsible for obtaining authorization and complying with the law. This
+> software is provided "as is", with no warranty or liability for misuse.
