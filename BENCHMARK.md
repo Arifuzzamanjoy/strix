@@ -1,4 +1,4 @@
-# Benchmark: Strix vs Cairn across models
+# Benchmark: Strix, Cairn and DSPy across models
 
 This reproduces the framework/model comparison from a fresh machine in a few commands.
 It runs each framework and model against a local, deliberately-vulnerable target
@@ -42,7 +42,7 @@ cp example.env .env           # then edit .env
 `.env` is git-ignored. The key is read only from `.env` (or the shell); it is never
 printed or committed.
 
-## 4. Build the target and the Cairn worker
+## 4. Build the target and the framework images
 
 Start the local target (deliberately vulnerable — run only on a trusted, non-exposed host):
 
@@ -69,6 +69,16 @@ docker build -t cairn-worker-lite:pi -f containers/cairn-worker-lite.Dockerfile 
 # then set "cairn_image": "cairn-worker-lite:pi" in bench.json
 ```
 
+DSPy is a built-in framework (a small pentest agent authored on DSPy); its agent runs from a
+prebuilt image on the fence, like Cairn's worker. Build it once before running a `dspy` cell:
+
+```bash
+make dspy-image               # docker build -t strix-dspy-agent -f containers/dspy-agent.Dockerfile containers/
+```
+
+The image is ~0.25 GB (Python, DSPy and `requests`). Strix needs no image step — it runs from
+this repo — and the `dspy` adapter refuses to start with a clear message if its image is absent.
+
 Confirm the fence holds before any real run:
 
 ```bash
@@ -88,7 +98,7 @@ cp scope-bench.example.json scope-bench.json
 |---|---|
 | `target` | URL of the target (the lab host, e.g. `http://juice.test:3001`) |
 | `scope` | scope file with the caps (budget, time, requests) applied to every run |
-| `frameworks` | `["cairn", "strix"]` — run in this order (cheapest first) |
+| `frameworks` | which to run, in order (cheapest first), e.g. `["cairn", "strix"]`; `dspy` is also available once its image is built (§4) |
 | `models` | OpenRouter model ids, e.g. `openrouter/deepseek/deepseek-v4.1-flash` |
 | `repeats` | how many times to run each framework×model cell |
 | `cairn_image` | Docker image for the Cairn worker (slim image id) |
@@ -100,6 +110,24 @@ cp scope-bench.example.json scope-bench.json
 `scope-bench.json` holds the per-run caps (`max_budget_usd`, `max_hours_per_run`,
 `max_requests`, `memory`, …) and maps the lab host to the local target via
 `lab_upstreams`.
+
+To run just DSPy (after building its image in §4), point `bench.json` at it with a chat
+model — DSPy's model calls go through the gateway's LLM route and it forces Chat Completions,
+so a reasoning model that returns an empty message can't be parsed (§7):
+
+```json
+{
+  "target": "http://juice.test:3001",
+  "scope": "scope-bench.json",
+  "frameworks": ["dspy"],
+  "models": ["openrouter/openai/gpt-4o-mini"],
+  "repeats": 1,
+  "fresh_target": true
+}
+```
+
+Then `make bench` runs the cell with the auto-check on, so its Proven column is filled from
+the target itself (see §7).
 
 ## 6. Run
 
@@ -136,7 +164,10 @@ The table columns are: **Framework**, **Model**, **Run result**, **Run time (min
 **Scoring.** Every column is automatic. **Unproven suspicions** is a coarse auto-count:
 for Strix, SARIF items not marked "ruled out / no issue"; for Cairn, the findings it
 enumerates in its facts (it tends to record one summary fact listing "(1) … (N)", so the
-count follows that, not the number of facts). The detailed findings live in each run's
+count follows that, not the number of facts); for DSPy, the number of weaknesses its module
+writes (or, if the model's reply can't be parsed, one note per reachable path — see "DSPy
+specifics" below). Each adapter counts its own suspicions into `result.json`; the benchmark
+no longer parses any framework's output itself. The detailed findings live in each run's
 report — for Cairn, in the write-up copied to `cairn-container/`.
 
 **Proven flaws (with evidence)** is filled by the target itself, not by hand, when
@@ -157,9 +188,25 @@ manual review (check each suspicion against `GET /api/Challenges` yourself). Res
 fresh target per cell also means the `make juice-shop` container is recreated by the
 benchmark, so you don't need to restart it between runs.
 
+**DSPy specifics.** The `dspy` agent does a little read-only recon through the gateway
+(homepage, `robots.txt`, `/.well-known/security.txt`, `/ftp/acquisitions.md`, `package.json`,
+a product search), then asks a DSPy module to name the weaknesses it sees — those are its
+unproven suspicions. Its **Proven flaws** come from the same auto-check as every framework:
+the recon actually fetches those paths through the gateway, so solves like "Confidential
+Document" (`/ftp/acquisitions.md`) and "Security Policy" (`/.well-known/security.txt`) turn up
+in the target's own challenge record, no differently from Strix or Cairn. Because its model
+calls go through the gateway's LLM route, use a **chat** model: DSPy forces Chat Completions,
+and a reasoning model that returns an empty message can't be parsed. On any model or parse
+failure the agent falls back to one info-level note per reachable path instead of failing the
+run, so a cell always reports what it saw (if the **Unproven suspicions** are all
+`reachable: …` notes, the model step fell back). In one `gpt-4o-mini` run it proved 2
+challenges and claimed 5 suspicions — but, as above, a single run is noisy; treat that as one
+sample, not a score, and raise `repeats` for a real figure.
+
 ## Cost note
 
 Spend depends entirely on the models. The default DeepSeek/Qwen models cost ~$0.006–0.01
 per Cairn run and ~$0.05–0.15 per Strix run (Strix does more, and runs a small DeepSeek
-approval judge on top). Expensive models (e.g. GLM-5.3) cost much more and can hit the
-per-run budget cap. Keep `budget_usd` conservative and watch `RESULTS.md`.
+approval judge on top). DSPy is the cheapest — it makes only a couple of small model calls
+per run, well under a cent on `gpt-4o-mini`. Expensive models (e.g. GLM-5.3) cost much more
+and can hit the per-run budget cap. Keep `budget_usd` conservative and watch `RESULTS.md`.
