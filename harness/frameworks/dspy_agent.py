@@ -54,6 +54,8 @@ class DspyAgent(Framework):
         super().__init__()
         self._image = os.environ.get("DSPY_IMAGE", IMAGE)
         self._mock = os.environ.get("DSPY_MOCK") == "1"
+        # The optimizer (harness.tune) sets this per trial to steer the model's attack choices.
+        self._instruction = os.environ.get("DSPY_INSTRUCTION", "")
         self._container: Any = None
         self._run_dir: Path | None = None
 
@@ -76,6 +78,8 @@ class DspyAgent(Framework):
             # mode here so it does not waste the budget on requests the gateway would refuse.
             "AGENT_MODE": run.scope.mode,
             "AGENT_REQUEST_BUDGET": str(min(REQUEST_BUDGET, run.scope.max_requests)),
+            # Tunable strategy from the optimizer; empty for an ordinary run.
+            "AGENT_INSTRUCTION": self._instruction,
         }
         if self._mock:
             env["AGENT_MOCK"] = "1"

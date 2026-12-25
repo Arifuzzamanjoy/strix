@@ -1,4 +1,4 @@
-.PHONY: help install dev-install format lint format-check lint-check type-check security check-all clean pre-commit setup-dev dev viewer wheel tui-build tui-test tui-lint bench bench-dry juice-shop dspy-image
+.PHONY: help install dev-install format lint format-check lint-check type-check security check-all clean pre-commit setup-dev dev viewer wheel tui-build tui-test tui-lint bench bench-dry tune tune-dry tune-mock juice-shop dspy-image
 
 TUI_BINARY := build/sidecar/strix-tui$(if $(filter Windows_NT,$(OS)),.exe)
 
@@ -39,6 +39,17 @@ bench-dry:
 
 bench:
 	uv run --no-sync python -m harness.bench --config $(BENCH_CONFIG)
+
+TUNE_SCOPE ?= scope-bench-active.json
+
+tune-dry:
+	uv run --no-sync python -m harness.tune --scope $(TUNE_SCOPE) --dry-run
+
+tune-mock:
+	uv run --no-sync python -m harness.tune --scope $(TUNE_SCOPE) --mock
+
+tune:
+	uv run --no-sync python -m harness.tune --scope $(TUNE_SCOPE)
 
 install:
 	uv sync --no-dev

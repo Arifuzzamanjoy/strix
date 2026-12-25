@@ -245,6 +245,12 @@ settles on the best. It needs no model or network of its own, so tuning across a
 `repeats` adds no spend; a refinement source backed by the gateway LLM route can replace the
 fixed refinements, and that spend is capped like any other call.
 
+`harness/tune.py` (`make tune`, or `make tune-mock` for a no-spend dry of the loop) drives
+this against the DSPy agent: each trial proposes a strategy instruction, runs the agent on a
+fresh target, and scores it by the proven-flaws count, so the optimizer tunes toward what the
+target actually confirms. A `GEPA`/`MIPROv2` optimizer can replace the hill climb without
+touching the scoring or the runner. See [`../DSPY_ATTACKER.md`](../DSPY_ATTACKER.md) §6.
+
 ## Try it on a local app
 
 Point a made-up host at something on your own machine:

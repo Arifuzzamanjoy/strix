@@ -1,8 +1,8 @@
 # Making the DSPy agent a real attacker
 
-Status: **shipped** — the exploit/verify step described below is in the tree and validated
-(see §5). The feedback-loop and model-selection parts are partly built, with the rest a
-roadmap (§6).
+Status: **shipped** — the exploit/verify step (§5) and the optimizer loop that tunes against
+the proven count (§6) are in the tree and validated. Model-driven exploit *selection* and a
+`GEPA`/`MIPROv2` optimizer are the remaining roadmap (§7).
 
 The `dspy` framework was the weakest attacker in the benchmark: across runs it proved only
 **2** Juice Shop challenges, while Cairn proved 10–18. This note explains why, what the
@@ -37,7 +37,7 @@ target records the hits.
 
 ## 2. What the research says
 
-Sources are listed in §7; the load-bearing points:
+Sources are listed in §8; the load-bearing points:
 
 - **Decoupling reconnaissance from exploitation.** Recent LLM-pentest work argues that
   end-to-end scores hide exploitation ability, because a weak recon stage masks whatever
@@ -135,14 +135,43 @@ no *new* solves beyond the catalog on that run, which is the expected place a st
 would help. Total model spend for this work was **$0.00042** (one live run), well under the
 $0.30 cap.
 
-## 6. What is left to decide / build
+## 6. Tuning against the proven count (the optimizer loop)
 
-- **Wire the optimizer seam to the proven count.** The pieces exist
-  (`harness/optimize.py`: `Optimizer`, `TextualOptimizer`, `optimize()`). The next step is a
-  benchmark path that runs the agent across `repeats`, scores each run by proven flaws
-  (optionally minus a per-dollar penalty, which `Score.value` already supports), and feeds the
-  best instruction forward — a hill climb now, a DSPy `GEPA`/`MIPROv2` loop later with the
-  proven count as the metric and a one-line "what missed" as GEPA's textual feedback.
+`harness/tune.py` connects the optimizer seam to the real benchmark. Each trial it proposes a
+strategy instruction, resets a fresh Juice Shop, runs the `dspy` agent through the guarded
+runner with that instruction (the adapter passes it on as `AGENT_INSTRUCTION`, and the model's
+`Assess` signature reads it), and scores the trial by the challenges the target itself marks
+solved — the same proven-flaws metric as the rest of the benchmark. `TextualOptimizer` (the
+existing textual-gradient hill climb) proposes a base instruction and one strategy hint per
+step, then settles on the best; it needs no model of its own, and its objective is
+`Score.value`, so a per-dollar penalty can be dialled in. A different `Optimizer` — a DSPy
+`GEPA`/`MIPROv2` run that reads per-trial feedback — drops in without touching the scoring or
+the runner.
+
+```bash
+uv run --no-sync python -m harness.tune --scope scope-bench-active.json --mock   # no spend
+uv run --no-sync python -m harness.tune --scope scope-bench-active.json --steps 4 # live
+```
+
+Because the deterministic catalog runs every trial, `--mock` (no model call) scores the
+catalog floor on every trial — which proves the whole loop (propose → run → score → update →
+best) for **$0**. Live trials show the instruction reaching the model.
+
+| Loop | Trials | Model | Proven base → best | Spend |
+| --- | ---: | --- | --- | ---: |
+| mock, active | 4 | none | 17 → 17 | $0 |
+| live, active | 4 | `gpt-4o-mini` | 17 → 17 | $0.0017 |
+
+The live run confirmed the instruction changes the model's behaviour — its claimed-suspicion
+count moved (20 → 21 → 22) as the strategy hint changed — but proven stayed at 17: the catalog
+already solves everything easily reachable on this target, so there is no headroom for the
+model to add a *new* solve, and the metric is saturated. That is exactly where a stronger
+model, a harder target, or a `GEPA` loop (which can tune toward the attacks that are *not* yet
+landing) would show a difference. The loop itself is correct and framework-neutral; what it
+needs to demonstrate lift is headroom above the floor.
+
+## 7. What is left to decide / build
+
 - **Promote the model from "extend" to "select".** Today the catalog always runs and the
   model adds to it. An alternative is `dspy.ReAct` with each catalog entry as a tool, letting
   the model drive the sequence and react to responses. That is a bigger change and worth doing
@@ -154,7 +183,7 @@ $0.30 cap.
   active scope. The default stays non-invasive for safety; promoting the active scope to the
   documented default for the DSPy comparison is a decision, not a code change.
 
-## 7. References
+## 8. References
 
 Gathered from the DSPy project and a web/arXiv/GitHub search on DSPy optimization and
 LLM-based penetration testing. DSPy docs are authoritative; the pentest papers are recent

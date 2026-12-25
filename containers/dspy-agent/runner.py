@@ -244,7 +244,12 @@ def recon_findings(observations: list[dict[str, object]]) -> list[dict[str, obje
 
 
 def assess(
-    model: str, api_base: str, rules: str, observations: list[dict[str, object]], attempted: str
+    model: str,
+    api_base: str,
+    rules: str,
+    observations: list[dict[str, object]],
+    attempted: str,
+    instruction: str = "",
 ) -> tuple[str, str]:
     import dspy  # noqa: PLC0415  (present only in the agent image)
 
@@ -262,8 +267,10 @@ def assess(
 
     class Assess(dspy.Signature):
         """Review authorized HTTP recon. Name further weaknesses, and propose concrete extra
-        requests that would demonstrate a flaw not already covered by the attempted ones."""
+        requests that would demonstrate a flaw not already covered by the attempted ones.
+        Follow the strategy instruction when choosing what to propose."""
 
+        instruction: str = dspy.InputField(desc="strategy to follow when proposing attacks")
         rules: str = dspy.InputField()
         observations: str = dspy.InputField()
         attempted: str = dspy.InputField(desc="attacks already tried, so do not repeat them")
@@ -274,7 +281,10 @@ def assess(
         )
 
     result = dspy.Predict(Assess)(
-        rules=rules, observations=json.dumps(observations)[:6000], attempted=attempted
+        instruction=instruction,
+        rules=rules,
+        observations=json.dumps(observations)[:6000],
+        attempted=attempted,
     )
     return str(result.findings), str(result.attacks)
 
@@ -316,6 +326,7 @@ def main() -> int:
                 os.environ.get("AGENT_RULES", ""),
                 observations,
                 attempted,
+                os.environ.get("AGENT_INSTRUCTION", ""),
             )
             findings += parse_findings(weaknesses)
             proposed = parse_attacks(extra, mode, limit=min(remaining, 8))
