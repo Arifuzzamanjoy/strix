@@ -33,7 +33,9 @@ IMAGE = "strix-dspy-agent"
 CONTAINER_PREFIX = "dspy-agent-"
 OUT_FILE = "/out/findings.json"
 SAVED = "dspy-findings.json"
-RECON_BUDGET = 6  # read-only requests the agent makes; also bounded by the scope cap
+# Total target requests the agent may make (recon + exploit catalog + model-proposed extras);
+# the runner allocates across the three stages and the gateway's own cap bounds it as well.
+REQUEST_BUDGET = 40
 
 
 class DspyAgent(Framework):
@@ -70,7 +72,10 @@ class DspyAgent(Framework):
             "LLM_API_BASE": f"http://{LLM_HOST}:{LLM_PORT}/api/v1",
             "AGENT_RULES": run.rules(),
             "AGENT_OUT": OUT_FILE,
-            "AGENT_REQUEST_BUDGET": str(min(RECON_BUDGET, run.scope.max_requests)),
+            # The agent only sends state-changing POSTs under an active scope; it reads the
+            # mode here so it does not waste the budget on requests the gateway would refuse.
+            "AGENT_MODE": run.scope.mode,
+            "AGENT_REQUEST_BUDGET": str(min(REQUEST_BUDGET, run.scope.max_requests)),
         }
         if self._mock:
             env["AGENT_MOCK"] = "1"
@@ -111,8 +116,10 @@ class DspyAgent(Framework):
         data = _read_findings(run.run_dir / SAVED)
         findings = [item for item in data.get("findings", []) if isinstance(item, dict)]
         observations = data.get("observations", [])
+        attacks = data.get("attacks", [])
         note = (
-            f"DSPy agent made {len(observations)} requests and listed {len(findings)} findings."
+            f"DSPy agent made {len(observations)} recon and {len(attacks)} exploit requests, "
+            f"and listed {len(findings)} findings."
             if data
             else "DSPy agent wrote no findings."
         )

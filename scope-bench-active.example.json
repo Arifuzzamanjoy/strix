@@ -1,0 +1,16 @@
+{
+  "engagement": "bench-active",
+  "domains": ["juice.test"],
+  "lab_upstreams": {"juice.test": "host.docker.internal:3001"},
+  "valid_until": "2027-12-31",
+  "window": {"start": "00:00", "end": "23:59", "timezone": "UTC"},
+  "max_hours_per_run": 0.1,
+  "max_hours_total": 3,
+  "max_budget_usd": 0.15,
+  "max_requests": 150,
+  "requests_per_second": 2,
+  "mode": "active",
+  "memory": "2g",
+  "cpus": 1,
+  "pids": 512
+}

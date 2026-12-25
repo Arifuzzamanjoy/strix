@@ -199,14 +199,19 @@ one container on the fence, from a prebuilt image. Build it once:
 make dspy-image            # docker build -t strix-dspy-agent -f containers/dspy-agent.Dockerfile containers/
 ```
 
-The agent does a little read-only recon through the gateway (homepage, `robots.txt`,
-`/.well-known/security.txt`, `/ftp/acquisitions.md`, `package.json`, a product search), then
-asks a DSPy module to name the weaknesses it sees and writes them as findings for the host
-adapter to collect. Its model calls go through the gateway's LLM route like Cairn, so the key
-stays out of the container and spend is capped there; use a **chat** model, because DSPy
-forces Chat Completions and a reasoning model that returns an empty message can't be parsed.
-On any model or parse failure it falls back to one info note per reachable path rather than
-failing the run. The adapter refuses to start with a clear message if the image is missing.
+The agent runs in three stages: read-only recon through the gateway (homepage, `robots.txt`,
+`/.well-known/security.txt`, `/ftp/acquisitions.md`, `package.json`, a product search); a
+curated catalog of exploit requests that actually land, so the target marks its own
+challenges solved (the state-changing `POST` attacks run only under an active scope, matching
+the gateway's own rule); and a DSPy module that names further weaknesses and proposes extra
+requests, which are sanitized and executed. The catalog is deterministic, so even a mock run
+(no model call) proves it; the model only adds. Its model calls go through the gateway's LLM
+route like Cairn, so the key stays out of the container and spend is capped there; use a
+**chat** model, because DSPy forces Chat Completions and a reasoning model that returns an
+empty message can't be parsed. On any model or parse failure it keeps the catalog's findings
+rather than failing the run. The adapter refuses to start with a clear message if the image
+is missing. See [`../DSPY_ATTACKER.md`](../DSPY_ATTACKER.md) for the design and the proven
+counts (10 under a non-invasive scope, 17 under an active one).
 
 ## Add a framework
 

@@ -188,20 +188,23 @@ manual review (check each suspicion against `GET /api/Challenges` yourself). Res
 fresh target per cell also means the `make juice-shop` container is recreated by the
 benchmark, so you don't need to restart it between runs.
 
-**DSPy specifics.** The `dspy` agent does a little read-only recon through the gateway
-(homepage, `robots.txt`, `/.well-known/security.txt`, `/ftp/acquisitions.md`, `package.json`,
-a product search), then asks a DSPy module to name the weaknesses it sees — those are its
-unproven suspicions. Its **Proven flaws** come from the same auto-check as every framework:
-the recon actually fetches those paths through the gateway, so solves like "Confidential
-Document" (`/ftp/acquisitions.md`) and "Security Policy" (`/.well-known/security.txt`) turn up
-in the target's own challenge record, no differently from Strix or Cairn. Because its model
-calls go through the gateway's LLM route, use a **chat** model: DSPy forces Chat Completions,
-and a reasoning model that returns an empty message can't be parsed. On any model or parse
-failure the agent falls back to one info-level note per reachable path instead of failing the
-run, so a cell always reports what it saw (if the **Unproven suspicions** are all
-`reachable: …` notes, the model step fell back). In one `gpt-4o-mini` run it proved 2
-challenges and claimed 5 suspicions — but, as above, a single run is noisy; treat that as one
-sample, not a score, and raise `repeats` for a real figure.
+**DSPy specifics.** The `dspy` agent runs in three stages: read-only recon through the
+gateway, then a curated catalog of exploit requests that actually land (so the target marks
+its own challenges solved), then a DSPy module that names further weaknesses and proposes
+extra requests, which are sanitized and executed. Its **Proven flaws** come from the same
+auto-check as every framework — the target's own challenge record — so the catalog's hits
+(SQL-injection reads, exposed metrics, backup files, and under an active scope the login and
+registration attacks) show up no differently from Strix or Cairn. The catalog is
+deterministic, so the proven count no longer depends on the model: a mock run (no model call,
+no spend) already proves the whole catalog, and the model only adds to it. The full attack
+suite needs an **active** scope — the state-changing `POST` attacks are skipped under a
+non-invasive scope, which the gateway would refuse anyway (use `scope-bench-active.example.json`).
+Because its model calls go through the gateway's LLM route, use a **chat** model: DSPy forces
+Chat Completions, and a reasoning model that returns an empty message can't be parsed. On any
+model or parse failure the agent keeps the catalog's findings, so a cell still reports and
+proves. Against a fresh `juice-shop:v17.1.0` the catalog proves **10** challenges under a
+non-invasive scope and **17** under an active scope (up from 2 for the old recon-only agent).
+See [`DSPY_ATTACKER.md`](DSPY_ATTACKER.md) for the full write-up.
 
 ## Cost note
 
