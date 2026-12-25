@@ -32,6 +32,10 @@ DEFAULT_PORT = 3001
 # The address the fence maps host.docker.internal to (Docker's default bridge gateway),
 # so the harness reads the same target the fenced agent reaches.
 DEFAULT_HOST = "172.17.0.1"
+# How many times reset() recreates the target trying to get a genuinely fresh (0-solved)
+# Juice Shop before giving up. A clean recreate is reliable, so one retry clears the rare
+# between-cell transient where the new container still reports the last cell's solves.
+RESET_ATTEMPTS = 3
 
 
 @dataclass(frozen=True)
@@ -130,15 +134,33 @@ class JuiceShop:
         return (self.base_url or f"http://{self.host}:{self.port}").rstrip("/")
 
     def reset(self) -> list[Challenge]:
-        """Replace the container with a fresh one and return its solved challenges.
+        """Replace the container with a fresh one and confirm it is actually fresh.
 
-        A fresh Juice Shop has nothing solved, so the list is normally empty; it is
-        returned rather than assumed empty so the caller can diff against it, and so a
-        non-empty baseline shows up instead of being silently counted as the run's work.
+        A new Juice Shop has nothing solved, so this returns an empty list. Between
+        back-to-back benchmark cells the recreated target has occasionally come up still
+        reporting the previous cell's solves; because the per-cell score is a before/after
+        diff, a contaminated baseline silently under-counts the run (the agent cannot "newly
+        solve" what already shows solved). So the container is recreated until the target
+        reports nothing solved, and a target that will not come up clean raises rather than
+        being scored as if it were fresh. Recreating in isolation is reliable, so a single
+        retry clears the transient.
 
         The port is bound to ``self.bind`` (the bridge gateway by default), so the target is
         not exposed on the VM's public interface.
         """
+        solved: list[Challenge] = []
+        for _ in range(RESET_ATTEMPTS):
+            self._recreate()
+            solved = self.solved()
+            if not solved:
+                return solved
+        raise LabError(
+            f"{self.container} still shows {len(solved)} solved after {RESET_ATTEMPTS} "
+            "resets; not a fresh target"
+        )
+
+    def _recreate(self) -> None:
+        """Remove the container and start a brand-new one, bound off the public interface."""
         _docker("rm", "-f", self.container)
         code, out = _docker(
             "run",
@@ -152,7 +174,6 @@ class JuiceShop:
         if code != 0:
             raise LabError(f"could not start {self.container}: {out.strip()}")
         self._wait_ready()
-        return self.solved()
 
     def solved(self) -> list[Challenge]:
         """The challenges the target currently marks as solved."""

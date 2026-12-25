@@ -121,7 +121,20 @@ def problems(scope: Scope, framework: Framework) -> list[str]:
     return found
 
 
+def apply_cairn_image(args: argparse.Namespace) -> None:
+    """Point the Cairn adapter at the image a run will actually use.
+
+    ``harness check --framework cairn`` otherwise looks for Cairn's default image and reports
+    it missing even when the benchmark (or this run) uses the slim ``cairn_image``. Passing
+    ``--cairn-image`` sets the env var the adapter reads, so check and run agree with the bench.
+    """
+    image = getattr(args, "cairn_image", None)
+    if image:
+        os.environ["CAIRN_IMAGE"] = image
+
+
 def cmd_check(args: argparse.Namespace) -> int:
+    apply_cairn_image(args)
     scope = load_scope(args.scope)
     found = problems(scope, FRAMEWORKS[args.framework]())
     try:
@@ -159,6 +172,7 @@ def license_gate(framework: Framework, *, allow_noncommercial: bool) -> None:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    apply_cairn_image(args)
     scope = apply_budget_cap(load_scope(args.scope), args.max_budget)
     targets = [scope.check_target(url) for url in args.target]
     framework = FRAMEWORKS[args.framework]()
@@ -368,6 +382,12 @@ def parser() -> argparse.ArgumentParser:
         if name in ("check", "run"):
             command.add_argument("--scope", type=Path, default=Path("scope.json"))
             command.add_argument("--framework", choices=sorted(FRAMEWORKS), default="strix")
+            command.add_argument(
+                "--cairn-image",
+                metavar="IMAGE",
+                help="Cairn worker image to use, matching the benchmark's cairn_image "
+                "(so check and run look for the image a run will actually pull)",
+            )
         if name == "discover":
             command.add_argument("domain")
             command.add_argument("--out", type=Path)

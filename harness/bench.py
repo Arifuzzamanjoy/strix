@@ -423,6 +423,10 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = Path(cfg.out) if cfg.out else RUNS_DIR / f"benchmark-{stamp}"
     out_dir.mkdir(parents=True, exist_ok=True)
     rows_path = out_dir / "rows.jsonl"
+    # A reused out_dir (an explicit cfg.out) may still hold rows.jsonl from an earlier run.
+    # RESULTS.md is rebuilt from this run's rows alone, so start the detail record fresh too;
+    # otherwise rows.jsonl would mix old and new cells and disagree with RESULTS.md.
+    rows_path.unlink(missing_ok=True)
 
     _, key, _ = model_settings()
     live = not (cfg.mock or args.dry_run)

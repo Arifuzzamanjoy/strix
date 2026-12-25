@@ -339,3 +339,31 @@ def test_main_resets_and_counts_proven(tmp_path: Path, monkeypatch: pytest.Monke
     assert all(r["Runs"] == "1" for r in results)
     assert all(r["Proven (mean)"] == "1.0" and r["Proven (range)"] == "1" for r in results)
     assert all(r["Of which page-visit (mean)"] == "0.0" for r in results)
+
+
+def test_reused_out_dir_starts_rows_fresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A rows.jsonl left by an earlier run is cleared, so it matches the rebuilt RESULTS.md."""
+    (tmp_path / "scope-bench.json").write_text(
+        json.dumps({"max_budget_usd": 0.15}), encoding="utf-8"
+    )
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    (out_dir / "rows.jsonl").write_text(
+        json.dumps({"tag": "stale-from-a-previous-run", "framework": "strix"}) + "\n",
+        encoding="utf-8",
+    )
+    cfg_path = write_config(
+        tmp_path, frameworks=["strix"], models=["openrouter/a"], out=str(out_dir)
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(bench, "RUNS_DIR", tmp_path / "runs")
+    monkeypatch.setattr(bench, "model_settings", lambda: ("openrouter/a", "key", None))
+    monkeypatch.setattr(bench, "key_spent", lambda _key: 0.0)
+    monkeypatch.setattr(bench, "newest_run", lambda *_a, **_k: None)
+    monkeypatch.setattr(bench, "run_cell", lambda *_a, **_k: 0)
+
+    assert bench.main(["--config", str(cfg_path)]) == 0
+
+    tags = [json.loads(line)["tag"] for line in (out_dir / "rows.jsonl").read_text().splitlines()]
+    assert "stale-from-a-previous-run" not in tags  # the old detail record was not carried over
+    assert tags == ["strix-a-r1"]  # only this run's single cell remains

@@ -107,6 +107,23 @@ def test_max_budget_override_only_lowers_the_scope_budget(tmp_path: Path) -> Non
     assert runner.apply_budget_cap(scope, 0.9).max_budget_usd == 0.15  # never raises it
 
 
+def test_cairn_image_flag_points_the_check_at_the_runs_image(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("CAIRN_IMAGE", raising=False)
+    runner.apply_cairn_image(SimpleNamespace(cairn_image="cairn-worker-lite:pi"))
+    assert os.environ["CAIRN_IMAGE"] == "cairn-worker-lite:pi"
+
+
+def test_cairn_image_flag_absent_leaves_the_env_untouched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CAIRN_IMAGE", "already-set")
+    runner.apply_cairn_image(SimpleNamespace(cairn_image=None))  # --cairn-image not passed
+    runner.apply_cairn_image(SimpleNamespace())  # a command without the flag at all
+    assert os.environ["CAIRN_IMAGE"] == "already-set"
+
+
 def test_verdict_never_calls_an_empty_run_tested() -> None:
     assert "Nothing was tested" in verdict("finished", 0)
     assert "incomplete" in verdict("run hour cap reached", 5)

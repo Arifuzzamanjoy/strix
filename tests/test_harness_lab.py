@@ -72,7 +72,7 @@ def test_fetch_raises_on_http_error(monkeypatch: pytest.MonkeyPatch) -> None:
         JuiceShop().solved()
 
 
-def test_reset_recreates_container_and_returns_solved(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_reset_recreates_container_and_returns_fresh(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[str, ...]] = []
 
     def fake_docker(*args: str) -> tuple[int, str]:
@@ -80,17 +80,39 @@ def test_reset_recreates_container_and_returns_solved(monkeypatch: pytest.Monkey
         return 0, "container-id"
 
     monkeypatch.setattr(lab, "_docker", fake_docker)
-    monkeypatch.setattr(
-        JuiceShop,
-        "_fetch",
-        lambda _self: [{"solved": True, "key": "k1", "name": "One"}],
-    )
+    monkeypatch.setattr(JuiceShop, "_fetch", lambda _self: [])  # a fresh target: nothing solved
     before = JuiceShop(image="img", container="js", port=3002).reset()
-    assert before == [Challenge("k1", "One")]
+    assert before == []  # reset confirms the target is fresh and returns the empty baseline
     assert calls[0] == ("rm", "-f", "js")
     # The port is published on the bridge gateway, not 0.0.0.0, so the target is not exposed
     # on the VM's public interface; the host scorer and the fenced attacker still reach it.
     assert calls[1] == ("run", "-d", "--name", "js", "-p", f"{lab.DEFAULT_HOST}:3002:3000", "img")
+
+
+def test_reset_retries_until_target_is_fresh(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The first recreate comes up still showing a solve (the between-cell transient); the
+    # retry comes up clean, so reset recovers and returns the empty baseline.
+    recreates = {"n": 0}
+    monkeypatch.setattr(lab, "_docker", lambda *_a: (0, "id"))
+    stale = [{"solved": True, "key": "k1", "name": "One"}]
+
+    def fetch(_self: JuiceShop) -> list[dict[str, Any]]:
+        recreates["n"] += 1
+        return stale if recreates["n"] == 1 else []
+
+    monkeypatch.setattr(JuiceShop, "_fetch", fetch)
+    assert JuiceShop(container="js").reset() == []
+    assert recreates["n"] == 2  # recreated twice: once stale, once clean
+
+
+def test_reset_raises_when_target_never_fresh(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A target that will not come up clean must raise, never be scored as if it were fresh.
+    monkeypatch.setattr(lab, "_docker", lambda *_a: (0, "id"))
+    monkeypatch.setattr(
+        JuiceShop, "_fetch", lambda _self: [{"solved": True, "key": "k1", "name": "One"}]
+    )
+    with pytest.raises(LabError, match="not a fresh target"):
+        JuiceShop(container="js").reset()
 
 
 def test_reset_binds_to_requested_address(monkeypatch: pytest.MonkeyPatch) -> None:

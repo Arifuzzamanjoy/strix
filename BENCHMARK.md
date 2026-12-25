@@ -27,6 +27,9 @@ OpenRouter.
 ```bash
 git clone https://github.com/Arifuzzamanjoy/strix.git
 cd strix
+# The benchmark harness lives on its own branch until it is merged into the default branch;
+# a plain clone of the default branch does not include it. Check the branch out first:
+git checkout bench/fair-scoring-dec26
 uv sync                       # install Python deps
 ```
 
