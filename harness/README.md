@@ -1,7 +1,10 @@
 # Guarded pentest runner
 
-Runs a pen-testing framework (Strix or Cairn) against an approved target, with
-the limits enforced outside the model.
+Runs a pen-testing framework — Strix, Cairn or a DSPy agent — against an approved
+target, with the limits enforced outside the model. Which framework runs is resolved
+through a small registry, so more can be added without touching the core (see
+[Add a framework](#add-a-framework)). The top-level [../README.md](../README.md) is the
+project overview; this page is the runner's internals.
 
 ## Set up from a fresh clone
 
@@ -38,7 +41,8 @@ The host needs:
 - A Docker daemon of its own, version 28 or newer, that you control as root. The
   runner creates networks and containers on it.
 - Docker's normal bridge networking with iptables. That is what blocks the sandbox.
-- 10 GB of free disk for Strix, or about 45 GB with Cairn.
+- 10 GB of free disk for Strix, or about 45 GB with Cairn. The DSPy agent's image adds
+  only ~0.25 GB.
 
 That usually means a full VM, not a container. Most rented instances are containers:
 there Docker is missing, or only a socket from the provider's host is passed in.
@@ -68,7 +72,9 @@ Only trust a host after `verify-fence` reports that the fence holds.
    uv run --no-sync python -m harness run --target https://app.example.com
    ```
 
-   Add `--dry-run` to test the limits only, or `--framework cairn` to swap frameworks.
+   Add `--dry-run` to test the limits only, or `--framework <name>` to pick one (`strix`
+   the default, `cairn` or `dspy`; the choices come from the registry). A framework whose
+   licence is research-only is refused unless you also pass `--allow-noncommercial`.
 
 Each run writes to `pentest_runs/<run>/`:
 
@@ -152,7 +158,7 @@ behind. It only touches containers and networks the runner made.
 | Rate and request cap | Gateway |
 | Window and hour caps | The runner kills the framework and its containers. The gateway also shuts itself at the same time |
 | Memory, CPU, processes | Docker limits on the sandbox |
-| Model budget | Strix's own budget, or the gateway for Cairn |
+| Model budget | Strix's own budget; or the gateway, for frameworks that call the model from inside their container (Cairn, DSPy) |
 
 An entry in `domains` covers its subdomains. `exclude` wins over `domains`. Only the
 hosts given with `--target` can be reached during a run. Unknown settings in
@@ -182,11 +188,57 @@ Its agents call the model from inside the container, so the gateway offers them 
 extra route to OpenRouter chat completions and adds the key there. The agent never
 sees the key. Cairn records facts without a severity.
 
+## DSPy agent
+
+The `dspy` framework is a small pentest agent authored on [DSPy](https://github.com/stanfordnlp/dspy)
+(MIT), built in to this repo. Unlike Cairn, its code lives here
+(`harness/frameworks/dspy_agent.py` and `containers/dspy-agent/`), but like Cairn it runs in
+one container on the fence, from a prebuilt image. Build it once:
+
+```bash
+make dspy-image            # docker build -t strix-dspy-agent -f containers/dspy-agent.Dockerfile containers/
+```
+
+The agent does a little read-only recon through the gateway (homepage, `robots.txt`,
+`/.well-known/security.txt`, `/ftp/acquisitions.md`, `package.json`, a product search), then
+asks a DSPy module to name the weaknesses it sees and writes them as findings for the host
+adapter to collect. Its model calls go through the gateway's LLM route like Cairn, so the key
+stays out of the container and spend is capped there; use a **chat** model, because DSPy
+forces Chat Completions and a reasoning model that returns an empty message can't be parsed.
+On any model or parse failure it falls back to one info note per reachable path rather than
+failing the run. The adapter refuses to start with a clear message if the image is missing.
+
 ## Add a framework
 
-Write a class with `problems`, `start`, `poll` and `collect` (see
-`harness/frameworks/base.py`) and list it in `harness/frameworks/__init__.py`. Attach
-its container to `run.fence.network` and label it as the Cairn adapter does.
+A framework is one adapter class plus a declared manifest.
+
+1. Subclass `Framework` (`harness/frameworks/base.py`) with the lifecycle `problems`,
+   `start`, `poll` and `collect`, and a `name`. If it calls the model from inside a
+   container, set `needs_llm_route = True` so the gateway adds the capped LLM route (as
+   Cairn and DSPy do); attach the container to `run.fence.network` and label it the way the
+   Cairn adapter does. Its `collect` returns an `Outcome`, including its own `leads` count of
+   claimed weaknesses (the benchmark reads that, not per-framework parsing).
+2. Give it a `manifest = Manifest(...)` — `name`, `kind` (`peer` / `optimizer` / `provider`),
+   `license`, `external` (True when code or an image is installed separately and never
+   vendored, like Cairn), `commercial_ok` and `homepage`.
+3. Register it: list the class in `_BUILTIN` in `harness/frameworks/__init__.py`, or, from a
+   separate package, advertise it through the `strix_harness.frameworks` entry-point group.
+   Built-ins win on a name clash, so a packaged adapter can never shadow a built-in (Strix,
+   Cairn or DSPy). A `commercial_ok=False` framework stays off unless the operator passes
+   `--allow-noncommercial`.
+
+The full design — manifests, the registry, the framework-neutral scoring seam and the
+licensing rules — is in [../ARCHITECTURE.md](../ARCHITECTURE.md).
+
+### Optimizer seam
+
+`harness/optimize.py` adds a separate seam for *tuning* a framework rather than running one.
+An `Optimizer` proposes the next run configuration and learns from the shared `Score`
+(proven flaws, optionally less a cost penalty); `TextualOptimizer` is a minimal
+textual-gradient optimizer that walks a base instruction then one refinement per step and
+settles on the best. It needs no model or network of its own, so tuning across a benchmark's
+`repeats` adds no spend; a refinement source backed by the gateway LLM route can replace the
+fixed refinements, and that spend is capped like any other call.
 
 ## Try it on a local app
 
