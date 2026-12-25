@@ -10,10 +10,12 @@ not a pentest tool, so the "agent" is the tiny program we author on it. Build th
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
 import tarfile
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from docker import errors
@@ -24,8 +26,6 @@ from strix.runtime.docker_connection import connect_docker
 
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from harness.frameworks.base import RunContext
 
 
@@ -61,10 +61,10 @@ class DspyAgent(Framework):
 
     def problems(self) -> list[str]:
         try:
-            connect_docker().images.get(self._image)
+            image = connect_docker().images.get(self._image)
         except errors.ImageNotFound:
             return [f"image missing: {self._image} (build containers/dspy-agent.Dockerfile)"]
-        return []
+        return _stale_image(image)
 
     def start(self, run: RunContext) -> None:
         self._run_dir = run.run_dir
@@ -128,8 +128,34 @@ class DspyAgent(Framework):
             else "DSPy agent wrote no findings."
         )
         note += _model_note(data.get("model"))
+        note += _catalog_note(data.get("catalog"))
         summary = {"technical_analysis": _format(findings)} if findings else {}
         return Outcome(summary=summary, findings=findings, leads=len(findings), note=note)
+
+
+def _stale_image(image: Any) -> list[str]:
+    """Refuse an image built from a different ``runner.py`` than the one on disk.
+
+    The agent's source is copied into the image, so `make bench` after a pull happily runs the
+    previous agent: the results look healthy and belong to code that is no longer here. The
+    build records the source hash as a label, so the two can be compared without starting a
+    container. An image built without the label (a plain `docker build`) cannot be checked, and
+    is allowed rather than blocking a run on a missing label.
+    """
+    recorded = (getattr(image, "labels", None) or {}).get("runner_sha256") or ""
+    if not recorded:
+        return []
+    source = Path(__file__).resolve().parents[2] / "containers" / "dspy-agent" / "runner.py"
+    try:
+        actual = hashlib.sha256(source.read_bytes()).hexdigest()
+    except OSError:
+        return []
+    if actual == recorded:
+        return []
+    return [
+        f"image {IMAGE} was built from a different runner.py "
+        f"({recorded[:12]} in the image, {actual[:12]} on disk) — run `make dspy-image`"
+    ]
 
 
 def _copy_out(container: Any, destination: Path) -> None:
@@ -157,6 +183,24 @@ def _model_note(model: Any) -> str:
         return ""
     error = model.get("error") or "unknown error"
     return f" Model step failed ({error}); catalog-only fallback, not a full model run."
+
+
+def _catalog_note(catalog: Any) -> str:
+    """Flag a run whose request cap could not pay for the whole exploit catalog.
+
+    The catalog is deterministic, so it is the floor the proven count is read against. When the
+    cap cuts it short the proven count drops for a reason that is nothing to do with the
+    framework or the model, which would otherwise look like a genuine result.
+    """
+    if not isinstance(catalog, dict):
+        return ""
+    sent, total = catalog.get("sent"), catalog.get("total")
+    if not isinstance(sent, int) or not isinstance(total, int) or sent >= total:
+        return ""
+    return (
+        f" Request cap covered only {sent} of {total} catalog attacks, "
+        "so the proven count is below the catalog floor."
+    )
 
 
 def _read_findings(path: Path) -> dict[str, Any]:

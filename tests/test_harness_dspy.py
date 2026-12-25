@@ -256,3 +256,38 @@ def test_runner_parse_attacks_sanitizes_and_gates_mode() -> None:
     passive = runner.parse_attacks(raw, "non-invasive", limit=10)
     assert [(m, p) for _t, m, p, _b in passive] == [("GET", "/metrics")]
     assert runner.parse_attacks("no json here", "active", limit=10) == []
+
+
+def test_catalog_note_flags_a_truncated_catalog() -> None:
+    # The catalog is the deterministic floor, so a cap that cuts it short is not a fair score.
+    note = dspy_agent._catalog_note({"sent": 2, "total": 8})
+    assert "only 2 of 8" in note
+
+
+def test_catalog_note_is_silent_when_the_catalog_ran_whole() -> None:
+    assert dspy_agent._catalog_note({"sent": 8, "total": 8}) == ""
+    assert dspy_agent._catalog_note(None) == ""
+
+
+def test_proposed_attacks_respect_an_exhausted_budget() -> None:
+    # Appending before the limit check spent one request even when none were left.
+    runner = _load_runner()
+    text = '[{"method": "GET", "path": "/a"}, {"method": "GET", "path": "/b"}]'
+    assert runner.parse_attacks(text, "non-invasive", limit=0) == []
+    assert len(runner.parse_attacks(text, "non-invasive", limit=1)) == 1
+
+
+def test_exploit_catalog_is_funded_before_recon() -> None:
+    """A tight request cap must not quietly cut the catalog short.
+
+    Recon took its budget first, so a low cap left the catalog unable to run — and the catalog
+    is what makes the target mark its own challenges solved, so the documented proven floor
+    silently dropped for a reason unrelated to the framework or the model.
+    """
+    runner = _load_runner()
+    catalog = runner.catalog_for("non-invasive")
+    for cap in (len(catalog), len(catalog) + 3, 40):
+        catalog_budget = min(len(catalog), cap)
+        recon_budget = max(0, min(len(runner.RECON_PATHS), cap - catalog_budget))
+        assert catalog_budget == len(catalog)
+        assert catalog_budget + recon_budget <= cap

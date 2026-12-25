@@ -32,7 +32,9 @@ juice-shop:
 	bash scripts/juice-shop.sh
 
 dspy-image:
-	docker build -t strix-dspy-agent -f containers/dspy-agent.Dockerfile containers/
+	docker build -t strix-dspy-agent \
+	  --build-arg RUNNER_SHA256=$$(sha256sum containers/dspy-agent/runner.py | cut -d" " -f1) \
+	  -f containers/dspy-agent.Dockerfile containers/
 
 bench-dry:
 	uv run --no-sync python -m harness.bench --config $(BENCH_CONFIG) --dry-run

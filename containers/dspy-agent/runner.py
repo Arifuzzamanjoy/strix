@@ -232,6 +232,8 @@ def parse_attacks(
     non-invasive scope. The gateway is the real guard (out-of-scope hosts and excluded paths
     never leave it); this just keeps well-formed, in-contract requests and caps how many.
     """
+    if limit <= 0:  # no request budget left: appending before the check spent one anyway
+        return []
     text = text.strip()
     start, end = text.find("["), text.rfind("]")
     if start == -1 or end <= start:
@@ -283,6 +285,14 @@ def assess(
 ) -> tuple[str, str]:
     import dspy  # noqa: PLC0415  (present only in the agent image)
 
+    # DSPy caches completions on disk by default (~/.dspy_cache, 30 GB), and its cache key
+    # deliberately ignores api_base, api_key and base_url. For a benchmark both are wrong: a
+    # second run of the same cell would be served the first run's completion, so it would make
+    # no model call, report no spend, and return an identical answer — repeats meant to measure
+    # variance would average a single sample, and two different gateways or models reached
+    # through one alias would share entries. Each cell has to be a real call to be a measurement.
+    dspy.configure_cache(enable_disk_cache=False, enable_memory_cache=False)
+
     lm = dspy.LM(
         f"openai/{model}",
         api_base=api_base,
@@ -333,14 +343,21 @@ def main() -> int:
     out = os.environ.get("AGENT_OUT", "/out/findings.json")
     mode = os.environ.get("AGENT_MODE", "non-invasive")
     budget = int(os.environ.get("AGENT_REQUEST_BUDGET", "40"))
-    recon_budget = min(len(RECON_PATHS), budget)
+
+    # The catalog is reserved its budget before recon takes any. Recon ran first and kept all
+    # it wanted, so a tight request cap ate the budget the catalog needed and silently cut it
+    # short: at a cap of 8, two of the eight attacks were sent and the documented floor of 10
+    # proven challenges quietly became a handful. Recon is read-only context for the model,
+    # while the catalog is what makes the target mark its own challenges solved, so the
+    # proven floor stays reproducible only if the catalog is funded first.
+    attacks = list(catalog_for(mode))
+    catalog_budget = min(len(attacks), budget)
+    recon_budget = max(0, min(len(RECON_PATHS), budget - catalog_budget))
+    short_by = len(attacks) - catalog_budget
 
     observations = observe(base, RECON_PATHS, recon_budget)
-    remaining = max(0, budget - len(observations))
-
-    attacks = list(catalog_for(mode))
-    results = exploit(base, attacks, remaining)
-    remaining = max(0, remaining - len(results))
+    results = exploit(base, attacks, catalog_budget)
+    remaining = max(0, budget - len(observations) - len(results))
     findings = attack_findings(results)
 
     # The model stage is scored on the catalog floor if it fails, so a failure is otherwise
@@ -387,11 +404,20 @@ def main() -> int:
                 "observations": observations,
                 "attacks": results,
                 "model": model,
+                # How much of the exploit catalog the request budget could pay for. A short
+                # catalog lowers the proven count for reasons that have nothing to do with the
+                # framework or the model, so the host adapter says so rather than letting the
+                # cell read as a fair result.
+                "catalog": {"sent": len(results), "total": len(attacks)},
             }
         ),
         encoding="utf-8",
     )
     degraded = "" if not (model["attempted"] and not model["ok"]) else " (model step failed)"
+    if short_by:
+        degraded += (
+            f" (request budget {budget} covered only {catalog_budget}/{len(attacks)} attacks)"
+        )
     sys.stdout.write(
         f"dspy-agent: {len(findings)} findings, {len(results)} attacks, "
         f"{len(observations)} recon requests{degraded}\n"
