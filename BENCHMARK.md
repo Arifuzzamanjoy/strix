@@ -22,6 +22,32 @@ OpenRouter.
 - An **OpenRouter API key** with a little credit (the two cheap default models cost a
   few cents per Cairn run; Strix runs cost more — see the cost note at the end).
 
+### Docker Desktop and WSL2
+
+The defaults assume a plain Linux Docker daemon, where `host.docker.internal` and the
+published target both sit on the bridge gateway `172.17.0.1`. Docker Desktop (including
+WSL2) differs in two ways that otherwise stop the benchmark:
+
+- It **cannot publish on the bridge gateway** — `make juice-shop` fails with
+  `/forwards/expose returned unexpected status: 500`, and there is no `docker0` in the
+  distro. It resolves `host-gateway` to its own address instead (an IPv6 ULA such as
+  `fdc4:f303:9324::254`).
+- A **loopback-published port is reachable from containers** through
+  `host.docker.internal` there, which it is not on a plain Linux daemon.
+
+So on Docker Desktop, publish the target on loopback and point the scorer at it — both are
+config, no code change:
+
+```json
+{ "juice_bind": "127.0.0.1", "juice_host": "127.0.0.1", "juice_port": 3011 }
+```
+
+Match `scope-bench.json` to the port (`"lab_upstreams": {"juice.test": "host.docker.internal:3011"}`)
+and the config's `target`. Loopback is stricter than the bridge-gateway default, so the
+"target isn't open to the world" property in §7 still holds. Pick a port nothing else holds:
+if the host port is taken, Docker **exits 0 having published nothing**, and the benchmark now
+refuses the run rather than scoring whatever else answers there (see §7).
+
 ## 2. Clone and install
 
 ```bash
@@ -109,6 +135,9 @@ cp scope-bench.example.json scope-bench.json
 | `margin_usd` | held back from the budget to absorb OpenRouter's usage-meter lag |
 | `min_cell_usd` | smallest budget worth starting a cell with; below it the grid stops (default `0.02`) |
 | `fresh_target` | reset to a brand-new Juice Shop before each cell and auto-count solved challenges (default `true` in the example; see §7) |
+| `juice_port` | host port the target is published on (default `3001`) |
+| `juice_bind` | address that port is published on (default `172.17.0.1`, Docker's bridge gateway) |
+| `juice_host` | address the host-side scorer reads the challenge record at (default `172.17.0.1`) |
 
 `scope-bench.json` holds the per-run caps (`max_budget_usd`, `max_hours_per_run`,
 `max_requests`, `memory`, …) and maps the lab host to the local target via
@@ -176,8 +205,15 @@ detailed findings live in each run's report — for Cairn, in the write-up copie
 `cairn-container/`.
 
 **Proven (mean)** is filled by the target itself, not by hand, when `fresh_target` is on.
-Juice Shop tracks which of its 107 built-in challenges have been solved and serves that
-record at `GET /api/Challenges`. Before each cell the harness replaces the target with a
+Juice Shop tracks which of its built-in challenges have been solved and serves that
+record at `GET /api/Challenges`. It ships 107 in `v17.1.0` but **enables only 91 of them in a
+container** — it turns 16 off when it detects Docker (Reflected XSS, CSP Bypass, Arbitrary File
+Write and others) and reports that as `disabledEnv`, while still listing them. 91 is therefore
+the reachable ceiling, and the reset prints it (`fresh target: 0 solved (91 of 107 challenges
+solvable here)`) so the proven counts are not read against a total no agent could reach. An
+agent that goes after a disabled challenge spends its budget on something the target will never
+mark solved, which is worth knowing when comparing how frameworks spend.
+Before each cell the harness replaces the target with a
 brand-new Juice Shop container (so nothing is solved to begin with — it prints
 `fresh target: 0 solved`), runs the framework, then diffs the challenge record and counts the
 ones that flipped to solved **during that run**. The app sets those flags itself when a real
@@ -200,6 +236,15 @@ So the comparison is fair:
 - **The target isn't open to the world.** The benchmark Juice Shop binds to the bridge
   gateway, not `0.0.0.0`, so it answers the host scorer and the fenced attacker but not the
   VM's public IP, where outside traffic could otherwise solve challenges for free.
+- **The target scored is the target this harness reset.** Docker can exit 0 having published
+  nothing when the host port is already held (Docker Desktop/WSL keeps a forward alive after
+  its container is gone). The fresh container is then unreachable while a stale listener
+  answers in its place, so the scorer and the fenced agent both read a Juice Shop that is
+  never reset — which reads as a healthy run with an oddly non-empty baseline, and silently
+  under-counts, because an agent cannot "newly solve" what already shows solved. The reset
+  now checks the port binding really exists and refuses the run otherwise, naming the port to
+  free; it is a separate check from the 0-solved baseline, because a stale target that happens
+  to show nothing solved would pass the baseline check and still be the wrong container.
 - **The attacker can't read the answer key.** The benchmark scopes exclude `/api/Challenges`,
   so a framework can't read the app's own list of intended challenges — the list the scorer
   diffs to count proven flaws; the scorer reads it directly, off the fenced gateway.
@@ -232,3 +277,30 @@ per Cairn run and ~$0.05–0.15 per Strix run (Strix does more, and runs a small
 approval judge on top). DSPy is the cheapest — it makes only a couple of small model calls
 per run, well under a cent on `gpt-4o-mini`. Expensive models (e.g. GLM-5.3) cost much more
 and can hit the per-run budget cap. Keep `budget_usd` conservative and watch `RESULTS.md`.
+
+**Why a cheap cell can report `$0.0000`.** Per-run cost is a delta of OpenRouter's key usage
+meter taken around the run, and that meter lags the calls behind it by longer than a short run
+takes. A cell whose model spend is a fraction of a cent — DSPy makes one small call — can
+therefore read as exactly `$0.0000` while the money was really spent; the cost usually lands a
+few seconds later and shows up in the grid total or the next cell instead. So read the
+**grid total** as the spend figure, not a single cheap row, and keep `margin_usd` set: the
+caps are enforced against the same lagging meter, which is what the margin absorbs. The grid
+total now waits for the meter to come to rest before it is recorded, so a reproduced run
+reports the same number instead of whatever the meter had caught up to.
+
+Each cell's cost is measured at the gateway, from the per-response figure the provider returns
+for every model call it forwards. That is the same money as the key's usage meter, counted where
+it is known immediately rather than after the meter catches up, so `rows.jsonl` keeps both
+(`gateway_spend` and `key_spend_meter`) and the table shows the gateway's.
+
+DSPy's own completion cache is turned off in the agent, which matters for repeats: it caches to
+disk by default (30 GB under `~/.dspy_cache`) and its cache key ignores `api_base`, so a second
+run of a cell would otherwise be served the first run's completion — no model call, no spend, an
+identical answer, and `repeats` averaging one sample while appearing to average several.
+
+A `$0.0000` row is worth a second look all the same, because a *failed* model stage also
+spends nothing. The two are easy to tell apart: on failure the run's `note` ends with
+`Model step failed (...); catalog-only fallback, not a full model run.` and
+`dspy-findings.json` carries `"model": {"attempted": true, "ok": false, ...}`. A successful
+stage records `"ok": true` and proposes extra requests, so its findings count rises above the
+catalog floor.
