@@ -99,6 +99,25 @@ def _tag(hint: str) -> str:
     return hint[:40].strip()
 
 
+def _optimizer_best(optimizer: Optimizer) -> tuple[RunConfig, Score] | None:
+    """An optimizer's own best, honouring its objective, when it exposes one.
+
+    The ``Optimizer`` protocol does not require a ``best()`` method, but an optimizer that
+    weighs a cost penalty (``TextualOptimizer``) ranks by that penalty, so defer to it rather
+    than impose a penalty-free ranking here.
+    """
+    getter = getattr(optimizer, "best", None)
+    if not callable(getter):
+        return None
+    result = getter()
+    if not (isinstance(result, tuple) and len(result) == 2):
+        return None
+    config, score = result
+    if isinstance(config, RunConfig) and isinstance(score, Score):
+        return config, score
+    return None
+
+
 def optimize(
     optimizer: Optimizer,
     run_once: Callable[[RunConfig], Score],
@@ -108,7 +127,8 @@ def optimize(
 
     ``run_once`` runs the wrapped framework with a proposed config and returns its shared
     score; the benchmark supplies one that executes a real guarded run, while a test supplies
-    a pure function so the loop costs nothing.
+    a pure function so the loop costs nothing. The winner is the optimizer's own best when it
+    reports one (so a cost penalty is respected), otherwise the highest raw score seen.
     """
     if steps < 1:
         raise ValueError("steps must be at least 1")
@@ -121,5 +141,8 @@ def optimize(
         history.append(score)
         if best is None or score.value() > best[1].value():
             best = (config, score)
+    chosen = _optimizer_best(optimizer)
+    if chosen is not None:
+        return chosen
     assert best is not None  # steps >= 1 guarantees one run
     return best

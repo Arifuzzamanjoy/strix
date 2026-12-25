@@ -75,6 +75,16 @@ def test_optimize_drives_the_loop_and_returns_the_best() -> None:
     assert score.proven == 4
 
 
+def test_optimize_respects_the_optimizers_cost_penalty() -> None:
+    # The dearer variant proves one more flaw but costs enough that the penalty outweighs it,
+    # so the driver must return the cheaper base variant, not the raw-highest score.
+    opt = TextualOptimizer("base", ["x"], cost_penalty=1.0)
+    scores = {"base": Score(proven=2, cost_usd=0.0), "x": Score(proven=3, cost_usd=5.0)}
+    config, score = optimize(opt, lambda c: scores[c.label], steps=2)
+    assert config.label == "base"
+    assert score.proven == 2
+
+
 def test_optimize_rejects_a_nonpositive_step_count() -> None:
     with pytest.raises(ValueError, match="at least 1"):
         optimize(TextualOptimizer("base"), lambda _c: Score(proven=0), steps=0)
