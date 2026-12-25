@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from typing import Any
 
@@ -123,6 +124,56 @@ def test_reset_binds_to_requested_address(monkeypatch: pytest.MonkeyPatch) -> No
     assert calls[1] == ("run", "-d", "--name", "js", "-p", "127.0.0.1:3002:3000", "img")
 
 
+def _docker_publishing(bindings: object) -> Any:
+    """Fake ``_docker`` whose inspect reports ``bindings`` for the target's container port."""
+
+    def fake_docker(*args: str) -> tuple[int, str]:
+        if args[0] == "inspect":
+            return (0, json.dumps({"3000/tcp": bindings}))
+        return (0, "id")
+
+    return fake_docker
+
+
+def test_reset_raises_when_docker_publishes_no_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Docker can exit 0 having published nothing when the host port is already held (Docker
+    # Desktop/WSL). The container is then unreachable while a stale listener answers in its
+    # place, so the scorer would diff a target this harness never reset.
+    monkeypatch.setattr(lab, "_docker", _docker_publishing([]))
+    monkeypatch.setattr(JuiceShop, "_fetch", lambda _self: [])
+    with pytest.raises(LabError, match="published no host port"):
+        JuiceShop(container="js", port=3002).reset()
+
+
+def test_reset_accepts_a_published_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        lab, "_docker", _docker_publishing([{"HostIp": "127.0.0.1", "HostPort": "3002"}])
+    )
+    monkeypatch.setattr(JuiceShop, "_fetch", lambda _self: [])
+    assert JuiceShop(container="js", port=3002, bind="127.0.0.1").reset() == []
+
+
+def test_reset_raises_when_another_port_is_published(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A binding for some other host port is not the one the scorer and the fence will use.
+    monkeypatch.setattr(
+        lab, "_docker", _docker_publishing([{"HostIp": "127.0.0.1", "HostPort": "3999"}])
+    )
+    monkeypatch.setattr(JuiceShop, "_fetch", lambda _self: [])
+    with pytest.raises(LabError, match="published no host port"):
+        JuiceShop(container="js", port=3002).reset()
+
+
+def test_reset_tolerates_unreadable_bindings(monkeypatch: pytest.MonkeyPatch) -> None:
+    # An inspect that says nothing is not evidence the port is unpublished, so the reset goes
+    # ahead and the readiness check stays responsible for proving the target is reachable.
+    def fake_docker(*args: str) -> tuple[int, str]:
+        return (1, "cannot inspect") if args[0] == "inspect" else (0, "id")
+
+    monkeypatch.setattr(lab, "_docker", fake_docker)
+    monkeypatch.setattr(JuiceShop, "_fetch", lambda _self: [])
+    assert JuiceShop(container="js", port=3002).reset() == []
+
+
 def test_is_page_visit_flags_read_only_solves() -> None:
     # Challenges the app marks solved from a plain visit/read, not a crafted exploit.
     assert lab.is_page_visit(Challenge("scoreBoardChallenge", "Score Board"))
@@ -147,3 +198,18 @@ def test_wait_ready_times_out(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(JuiceShop, "_fetch", never)
     with pytest.raises(LabError, match="was not ready"):
         JuiceShop(ready_timeout=0.0)._wait_ready()
+
+
+def test_enablement_counts_only_challenges_the_target_will_enable() -> None:
+    # Juice Shop still lists challenges it has turned off in this environment, so a score read
+    # against the shipped total counts flaws no agent could ever prove.
+    challenges = [
+        {"key": "a", "name": "A"},
+        {"key": "b", "name": "B", "disabledEnv": None},
+        {"key": "c", "name": "C", "disabledEnv": "Docker"},
+    ]
+    assert lab.enablement(challenges) == (2, 3)
+
+
+def test_enablement_of_an_empty_record() -> None:
+    assert lab.enablement([]) == (0, 0)

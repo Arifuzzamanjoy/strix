@@ -14,6 +14,7 @@ The harness reads the target at the same host-gateway address the fence resolves
 
 from __future__ import annotations
 
+import json
 import subprocess
 import time
 from dataclasses import dataclass
@@ -97,6 +98,20 @@ def solved_in(challenges: list[dict[str, Any]]) -> list[Challenge]:
     return out
 
 
+def enablement(challenges: list[dict[str, Any]]) -> tuple[int, int]:
+    """How many of the target's challenges can be solved here, and how many it ships.
+
+    Juice Shop disables some challenges when it detects it is running in a container and
+    records that in ``disabledEnv``, but it still lists them. In this image 16 of the 107 are
+    disabled, so the reachable ceiling is 91: scoring against 107 counts challenges that cannot
+    be solved however good the agent is, and an agent that goes after one spends its budget on
+    something the target will never mark solved.
+    """
+    total = len(challenges)
+    enabled = sum(1 for item in challenges if not item.get("disabledEnv"))
+    return enabled, total
+
+
 def newly_solved(before: list[Challenge], after: list[Challenge]) -> list[Challenge]:
     """Challenges solved during the run: in ``after`` but not ``before`` (matched by key)."""
     seen = {c.key for c in before}
@@ -111,6 +126,23 @@ def _docker(*args: str) -> tuple[int, str]:
         check=False,
     )
     return proc.returncode, (proc.stderr or proc.stdout)
+
+
+def _published_ports(container: str) -> dict[str, Any] | None:
+    """The container's host port bindings, or None when they cannot be read.
+
+    None and an empty mapping mean different things to the caller: "no answer from docker
+    inspect" is not evidence that the port is unpublished, while a mapping that holds no
+    binding for the port is.
+    """
+    code, out = _docker("inspect", container, "--format", "{{json .NetworkSettings.Ports}}")
+    if code != 0:
+        return None
+    try:
+        parsed = json.loads(out.strip())
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 @dataclass(frozen=True)
@@ -173,11 +205,39 @@ class JuiceShop:
         )
         if code != 0:
             raise LabError(f"could not start {self.container}: {out.strip()}")
+        self._verify_published()
         self._wait_ready()
+
+    def _verify_published(self) -> None:
+        """Fail when Docker started the container without actually publishing the port.
+
+        Docker can exit 0 having published nothing when the host port is already held — seen
+        on Docker Desktop/WSL, where a leftover forward keeps the port after its container is
+        gone. The new container is then unreachable at ``api()`` while the stale listener
+        answers there instead, so both the scorer and the fenced agent talk to someone else's
+        Juice Shop: the before/after diff scores a target this harness never reset, which looks
+        like a healthy run with an oddly non-empty baseline. Checking the binding turns that
+        silent mis-scoring into an error naming the port to free.
+        """
+        ports = _published_ports(self.container)
+        if ports is None:
+            return  # bindings unreadable; the readiness check still has to reach the target
+        bindings = ports.get("3000/tcp") or []
+        if any(str(bind.get("HostPort")) == str(self.port) for bind in bindings):
+            return
+        raise LabError(
+            f"{self.container} started but published no host port for "
+            f"{self.bind}:{self.port}; something else is holding port {self.port} "
+            "(a leftover container or host forward). Free it or set juice_port/juice_bind."
+        )
 
     def solved(self) -> list[Challenge]:
         """The challenges the target currently marks as solved."""
         return solved_in(self._fetch())
+
+    def enablement(self) -> tuple[int, int]:
+        """Solvable and shipped challenge counts for this target, as it reports them."""
+        return enablement(self._fetch())
 
     def _fetch(self) -> list[dict[str, Any]]:
         url = f"{self.api()}/api/Challenges"
