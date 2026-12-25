@@ -69,7 +69,9 @@ truth from self-report:
   brings up a brand-new Juice Shop (nothing solved), runs the framework, then diffs Juice
   Shop's own `GET /api/Challenges` record and counts the challenges that flipped to solved
   during the run. The app sets those flags when a real attack lands, so the count can't be
-  faked and the rule is identical for every framework.
+  faked and the rule is identical for every framework. The benchmark scopes keep the target
+  bound off the VM's public IP and hide that same challenge list from the attacker (the scorer
+  reads it directly), and the table splits out the challenges solved by a plain page visit.
 - **Unproven suspicions** are each adapter's own count of claimed weaknesses — Strix from its
   SARIF, Cairn from its facts, the DSPy agent from what its module writes. Each adapter
   reports its own number; the benchmark does no per-framework parsing.

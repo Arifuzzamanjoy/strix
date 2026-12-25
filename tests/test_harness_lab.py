@@ -88,7 +88,25 @@ def test_reset_recreates_container_and_returns_solved(monkeypatch: pytest.Monkey
     before = JuiceShop(image="img", container="js", port=3002).reset()
     assert before == [Challenge("k1", "One")]
     assert calls[0] == ("rm", "-f", "js")
-    assert calls[1] == ("run", "-d", "--name", "js", "-p", "3002:3000", "img")
+    # The port is published on the bridge gateway, not 0.0.0.0, so the target is not exposed
+    # on the VM's public interface; the host scorer and the fenced attacker still reach it.
+    assert calls[1] == ("run", "-d", "--name", "js", "-p", f"{lab.DEFAULT_HOST}:3002:3000", "img")
+
+
+def test_reset_binds_to_requested_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(lab, "_docker", lambda *a: (calls.append(a), (0, "id"))[1])
+    monkeypatch.setattr(JuiceShop, "_fetch", lambda _self: [])
+    JuiceShop(image="img", container="js", port=3002, bind="127.0.0.1").reset()
+    assert calls[1] == ("run", "-d", "--name", "js", "-p", "127.0.0.1:3002:3000", "img")
+
+
+def test_is_page_visit_flags_read_only_solves() -> None:
+    # Challenges the app marks solved from a plain visit/read, not a crafted exploit.
+    assert lab.is_page_visit(Challenge("scoreBoardChallenge", "Score Board"))
+    assert lab.is_page_visit(Challenge("directoryListingChallenge", "Confidential Document"))
+    # An injection/exploit challenge is not a page visit.
+    assert not lab.is_page_visit(Challenge("loginAdminChallenge", "Login Admin"))
 
 
 def test_reset_raises_when_run_fails(monkeypatch: pytest.MonkeyPatch) -> None:

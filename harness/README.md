@@ -133,6 +133,24 @@ make bench                            # run the grid
 The full end-to-end quickstart (prerequisites, clone, key, target, worker image) is in
 [../BENCHMARK.md](../BENCHMARK.md).
 
+So the numbers are fair to compare:
+
+- **Same setup for every cell.** The whole grid shares one scope, so every framework runs
+  under the same model, request cap, time limit and mode. Each run records its own mode,
+  image and caps into `rows.jsonl`, and `RESULTS.md` shows the mode and image next to each
+  cell, so the uniformity is auditable from the results alone.
+- **Repeats, not a single run.** Set `repeats` above 1 and `RESULTS.md` averages the repeats
+  of each framework×model cell and shows the min–max range, so one lucky or unlucky run is
+  not read as a score. The per-run detail stays in `rows.jsonl`.
+- **The target is not open to the world.** The benchmark Juice Shop binds to the bridge
+  gateway, not `0.0.0.0`, so it is reachable by the host scorer and the fenced attacker but
+  not from the VM's public IP, where outside traffic could otherwise solve challenges.
+- **The attacker can't read the answer key.** The benchmark scopes exclude `/api/Challenges`,
+  so a framework cannot read the app's own list of intended challenges (which the scorer uses
+  to count proven flaws); the scorer reads it directly, off the fenced gateway. Proven
+  challenges the app marks solved from a plain page visit rather than a crafted exploit are
+  also counted separately, so a page visit is not read as an exploit.
+
 ### Passive discovery
 
 ```bash

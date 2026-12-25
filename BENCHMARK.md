@@ -154,39 +154,55 @@ dirs and any path the worker names in its findings, e.g. a report it left under 
 The benchmark itself writes `pentest_runs/benchmark-<timestamp>/`:
 
 - `RESULTS.md` — a client-readable table (columns below).
-- `results.csv` and `results.json` — the same rows for your own analysis (spreadsheet or code).
-- `rows.jsonl` — one raw machine-readable record per run (all metrics, not just the table).
+- `results.csv` and `results.json` — the same summary table for your own analysis (spreadsheet or code).
+- `rows.jsonl` — one raw machine-readable record per run (all metrics and the solved challenge names, not just the summary).
 
-The table columns are: **Framework**, **Model**, **Run result**, **Run time (min)**,
-**Requests sent to Juice Shop**, **Proven flaws (with evidence)**, **Unproven suspicions**,
-**Model cost (USD)**.
+The table columns are: **Framework**, **Model**, **Runs**, **Proven (mean)**,
+**Proven (range)**, **Of which page-visit (mean)**, **Unproven (mean)**,
+**Model cost (mean USD)**, **Mode** and **Image**. Each row averages the repeats of one
+framework×model cell; the per-run detail stays in `rows.jsonl`.
 
-**Scoring.** Every column is automatic. **Unproven suspicions** is a coarse auto-count:
-for Strix, SARIF items not marked "ruled out / no issue"; for Cairn, the findings it
-enumerates in its facts (it tends to record one summary fact listing "(1) … (N)", so the
-count follows that, not the number of facts); for DSPy, the number of weaknesses its module
-writes (or, if the model's reply can't be parsed, one note per reachable path — see "DSPy
-specifics" below). Each adapter counts its own suspicions into `result.json`; the benchmark
-no longer parses any framework's output itself. The detailed findings live in each run's
-report — for Cairn, in the write-up copied to `cairn-container/`.
+**Scoring.** Every column is automatic. **Unproven (mean)** is a coarse auto-count,
+averaged over the cell's repeats: for Strix, SARIF items not marked "ruled out / no issue";
+for Cairn, the findings it enumerates in its facts (it tends to record one summary fact
+listing "(1) … (N)", so the count follows that, not the number of facts); for DSPy, the
+number of weaknesses its module writes (or, if the model's reply can't be parsed, one note
+per reachable path — see "DSPy specifics" below). Each adapter counts its own suspicions
+into `result.json`; the benchmark no longer parses any framework's output itself. The
+detailed findings live in each run's report — for Cairn, in the write-up copied to
+`cairn-container/`.
 
-**Proven flaws (with evidence)** is filled by the target itself, not by hand, when
-`fresh_target` is on. Juice Shop tracks which of its 107 built-in challenges have been
-solved and serves that record at `GET http://<target>/api/Challenges`. Before each cell
-the harness replaces the target with a brand-new Juice Shop container (so nothing is
-solved to begin with — it prints `fresh target: 0 solved`), runs the framework, then
-diffs the challenge record and counts the ones that flipped to solved **during that run**.
-The app sets those flags itself when a real attack lands, so the count can't be faked and
-the same rule applies to every framework and model. The solved challenge names are saved
-to `results.json` (the `Proven challenges` field) and to each `rows.jsonl` record, so a
+**Proven (mean)** is filled by the target itself, not by hand, when `fresh_target` is on.
+Juice Shop tracks which of its 107 built-in challenges have been solved and serves that
+record at `GET /api/Challenges`. Before each cell the harness replaces the target with a
+brand-new Juice Shop container (so nothing is solved to begin with — it prints
+`fresh target: 0 solved`), runs the framework, then diffs the challenge record and counts the
+ones that flipped to solved **during that run**. The app sets those flags itself when a real
+attack lands, so the count can't be faked and the same rule applies to every framework and
+model. **Of which page-visit (mean)** splits out the proven challenges the app marks solved
+from a plain visit or static-file read rather than a crafted exploit, so a page visit is not
+read as an exploit. The solved challenge names are saved to each `rows.jsonl` record, so a
 person can still audit exactly which flaws were proven.
 
-A single run is noisy — the same framework/model can prove a different number of
-challenges from one run to the next — so raise `repeats` and compare the spread rather
-than reading one run as a verdict. With `fresh_target` off, the column is left blank for
-manual review (check each suspicion against `GET /api/Challenges` yourself). Resetting a
-fresh target per cell also means the `make juice-shop` container is recreated by the
-benchmark, so you don't need to restart it between runs.
+So the comparison is fair:
+
+- **Repeats are averaged.** A single run is noisy — the same framework/model can prove a
+  different number of challenges from one run to the next — so raise `repeats` and the table
+  shows the mean with its min–max **range** instead of reading one run as a verdict. With
+  `fresh_target` off, the proven columns are left blank for manual review (check each
+  suspicion against `GET /api/Challenges` yourself).
+- **The same caps for every cell.** The whole grid shares one scope, so every framework runs
+  under the same model budget, request cap, time limit and **Mode**; each row records the mode
+  and target **Image** it ran under, so the uniformity is auditable from the results alone.
+- **The target isn't open to the world.** The benchmark Juice Shop binds to the bridge
+  gateway, not `0.0.0.0`, so it answers the host scorer and the fenced attacker but not the
+  VM's public IP, where outside traffic could otherwise solve challenges for free.
+- **The attacker can't read the answer key.** The benchmark scopes exclude `/api/Challenges`,
+  so a framework can't read the app's own list of intended challenges — the list the scorer
+  diffs to count proven flaws; the scorer reads it directly, off the fenced gateway.
+
+Resetting a fresh target per cell also means the `make juice-shop` container is recreated by
+the benchmark, so you don't need to restart it between runs.
 
 **DSPy specifics.** The `dspy` agent runs in three stages: read-only recon through the
 gateway, then a curated catalog of exploit requests that actually land (so the target marks

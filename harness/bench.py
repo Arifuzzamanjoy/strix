@@ -11,9 +11,11 @@ total cannot run past ``budget_usd`` by starting one more full-budget cell.
 
 Scoring note: every column is filled automatically. With ``fresh_target`` set, the
 runner starts each cell on a brand-new Juice Shop and records the challenges the app
-itself marks solved during the run as the "Proven flaws"; "Unproven suspicions" stay the
-weaknesses the framework merely claimed. Results land as RESULTS.md plus
-results.csv / results.json (the proven challenge names go to results.json and rows.jsonl).
+itself marks solved during the run as the proven flaws (split into crafted exploits and
+plain page visits); the unproven count stays the weaknesses the framework merely claimed.
+RESULTS.md / results.csv / results.json hold one row per framework+model cell, averaged
+over its repeats with the min-max range; the per-run detail and the solved challenge names
+go to rows.jsonl.
 """
 
 from __future__ import annotations
@@ -38,6 +40,7 @@ from harness.lab import (
     JuiceShop,
     LabError,
     Scoreboard,
+    is_page_visit,
     newly_solved,
 )
 
@@ -104,6 +107,23 @@ def scope_budget(scope: str) -> float:
         return float(raw["max_budget_usd"])
     except (OSError, ValueError, KeyError, TypeError):
         return DEFAULT_SCOPE_BUDGET
+
+
+def scope_settings(scope: str) -> dict[str, Any]:
+    """The run limits recorded against every row, so each run's settings are auditable.
+
+    They come from the one scope file the whole grid shares, which is what makes every
+    framework run under the same mode, request cap and time limit.
+    """
+    try:
+        raw = json.loads(Path(scope).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raw = {}
+    return {
+        "mode": raw.get("mode", "non-invasive"),
+        "max_requests": raw.get("max_requests"),
+        "max_hours_per_run": raw.get("max_hours_per_run"),
+    }
 
 
 def lab_for(cfg: BenchConfig) -> JuiceShop:
@@ -205,55 +225,96 @@ def run_cell(
     return subprocess.run(command, env=env, check=False).returncode  # noqa: S603
 
 
-# Plain, client-readable column names, shared by RESULTS.md, results.csv and results.json.
-COLUMNS = (
+# Plain, client-readable columns for the aggregated results table (RESULTS.md / results.csv /
+# results.json). Repeats of one framework+model cell are averaged into a single row with the
+# spread, so a single noisy run is never read as a score. The per-run detail (and the solved
+# challenge names) stay in rows.jsonl.
+SUMMARY_COLUMNS = (
     "Framework",
     "Model",
-    "Run result",
-    "Run time (min)",
-    "Requests sent to Juice Shop",
-    "Proven flaws (with evidence)",
-    "Unproven suspicions",
-    "Model cost (USD)",
+    "Runs",
+    "Proven (mean)",
+    "Proven (range)",
+    "Of which page-visit (mean)",
+    "Unproven (mean)",
+    "Model cost (mean USD)",
+    "Mode",
+    "Image",
 )
-NUMERIC_COLUMNS = (
-    "Run time (min)",
-    "Requests sent to Juice Shop",
-    "Unproven suspicions",
-    "Model cost (USD)",
+NUMERIC_SUMMARY = (
+    "Runs",
+    "Proven (mean)",
+    "Of which page-visit (mean)",
+    "Unproven (mean)",
+    "Model cost (mean USD)",
 )
-# An audit-only field kept out of RESULTS.md and results.csv (which stay at COLUMNS) but
-# carried in results.json: the names of the challenges counted under "Proven flaws".
-AUDIT_COLUMN = "Proven challenges"
 
 
-def _cell(value: Any) -> str:
-    return "" if value is None else str(value)
+def _numbers(group: list[dict[str, Any]], key: str) -> list[float]:
+    return [
+        v for r in group if isinstance((v := r.get(key)), (int, float)) and not isinstance(v, bool)
+    ]
 
 
-def table_rows(rows: list[dict[str, Any]]) -> list[dict[str, str]]:
-    """One record per run, keyed by the plain column names.
+def _mean(values: list[float]) -> float:
+    return sum(values) / len(values) if values else 0.0
 
-    "Proven flaws (with evidence)" holds the count of challenges the target marked solved
-    during the run, or is left empty when the run did not track a fresh target. The names
-    of those challenges travel in the audit-only ``AUDIT_COLUMN`` for results.json.
-    """
-    out: list[dict[str, str]] = []
+
+def _range(low: float | None, high: float | None) -> str:
+    if low is None or high is None:
+        return ""
+    return str(int(low)) if low == high else f"{int(low)}-{int(high)}"
+
+
+def aggregate(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Summarise each framework+model cell over its repeats, keeping first-seen order."""
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    order: list[tuple[str, str]] = []
     for row in rows:
-        spend = row.get("key_spend")
-        proven = row.get("proven")
-        names = "; ".join(c.get("name", "") for c in row.get("proven_challenges", []))
+        key = (str(row.get("framework", "")), str(row.get("model", "")))
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(row)
+    summary: list[dict[str, Any]] = []
+    for key in order:
+        group = groups[key]
+        proven = _numbers(group, "proven")
+        summary.append(
+            {
+                "framework": key[0],
+                "model": key[1],
+                "runs": len(group),
+                "proven_mean": _mean(proven),
+                "proven_min": min(proven) if proven else None,
+                "proven_max": max(proven) if proven else None,
+                "page_visit_mean": _mean(_numbers(group, "proven_page_visit")),
+                "leads_mean": _mean(_numbers(group, "leads")),
+                "cost_mean": _mean(_numbers(group, "key_spend")),
+                "image": next((str(r["image"]) for r in group if r.get("image")), ""),
+                "mode": next((str(r["mode"]) for r in group if r.get("mode")), ""),
+            }
+        )
+    return summary
+
+
+def summary_table(summary: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """One client-readable record per framework+model, keyed by ``SUMMARY_COLUMNS``."""
+    out: list[dict[str, str]] = []
+    for s in summary:
+        tracked = s["proven_min"] is not None
         out.append(
             {
-                "Framework": _cell(row.get("framework")),
-                "Model": _cell(row.get("model", "")).split("/")[-1],
-                "Run result": _cell(row.get("ended")),
-                "Run time (min)": _cell(row.get("minutes")),
-                "Requests sent to Juice Shop": _cell(row.get("forwarded")),
-                "Proven flaws (with evidence)": "" if proven is None else str(proven),
-                "Unproven suspicions": _cell(row.get("leads")),
-                "Model cost (USD)": f"{spend:.4f}" if isinstance(spend, (int, float)) else "",
-                AUDIT_COLUMN: names,
+                "Framework": str(s["framework"]),
+                "Model": str(s["model"]).split("/")[-1],
+                "Runs": str(s["runs"]),
+                "Proven (mean)": f"{s['proven_mean']:.1f}" if tracked else "",
+                "Proven (range)": _range(s["proven_min"], s["proven_max"]),
+                "Of which page-visit (mean)": f"{s['page_visit_mean']:.1f}" if tracked else "",
+                "Unproven (mean)": f"{s['leads_mean']:.1f}",
+                "Model cost (mean USD)": f"{s['cost_mean']:.4f}",
+                "Mode": str(s["mode"]),
+                "Image": str(s["image"]),
             }
         )
     return out
@@ -261,8 +322,7 @@ def table_rows(rows: list[dict[str, Any]]) -> list[dict[str, str]]:
 
 def write_csv(path: Path, table: list[dict[str, str]]) -> None:
     with path.open("w", encoding="utf-8", newline="") as handle:
-        # extrasaction="ignore" drops the audit-only column so the CSV keeps to COLUMNS.
-        writer = csv.DictWriter(handle, fieldnames=list(COLUMNS), extrasaction="ignore")
+        writer = csv.DictWriter(handle, fieldnames=list(SUMMARY_COLUMNS), extrasaction="ignore")
         writer.writeheader()
         writer.writerows(table)
 
@@ -272,9 +332,9 @@ def write_json(path: Path, table: list[dict[str, str]]) -> None:
 
 
 def render_results(cfg: BenchConfig, rows: list[dict[str, Any]], spent: float) -> str:
-    table = table_rows(rows)
-    header = "| " + " | ".join(COLUMNS) + " |"
-    rule = "|" + "|".join("---:" if c in NUMERIC_COLUMNS else "---" for c in COLUMNS) + "|"
+    table = summary_table(aggregate(rows))
+    header = "| " + " | ".join(SUMMARY_COLUMNS) + " |"
+    rule = "|" + "|".join("---:" if c in NUMERIC_SUMMARY else "---" for c in SUMMARY_COLUMNS) + "|"
     lines = [
         f"# Benchmark results — {datetime.now(UTC):%Y-%m-%d %H:%M UTC}",
         "",
@@ -284,20 +344,21 @@ def render_results(cfg: BenchConfig, rows: list[dict[str, Any]], spent: float) -
         header,
         rule,
     ]
-    lines.extend("| " + " | ".join(record[c] for c in COLUMNS) + " |" for record in table)
+    lines.extend("| " + " | ".join(record[c] for c in SUMMARY_COLUMNS) + " |" for record in table)
     lines += [
         "",
         f"**Total measured model cost: ${spent:.4f}.**",
         "",
-        "_Unproven suspicions_ are claimed weaknesses / review items the framework recorded. "
-        "_Proven flaws (with evidence)_ is the number of Juice Shop challenges the target itself "
-        "marked solved during the run: each cell starts on a fresh target (nothing solved), and "
-        "the harness diffs `GET /api/Challenges` before and after, so the app proves the flaw, "
-        "not a person. The solved challenge names are in `results.json` and `rows.jsonl`. A single "
-        "run is noisy — the same cell can prove a different count next time — so repeat for a "
-        "stable figure. Model cost is the real OpenRouter key delta, which settles a little higher "
-        "than shown because the usage API lags. The same rows are in `results.csv` and "
-        "`results.json` for your own analysis.",
+        "Each row averages the repeats of one framework+model cell; _(range)_ is the min-max "
+        "across them, so a single noisy run is not read as a score. _Proven (mean)_ is the "
+        "number of Juice Shop challenges the target itself marked solved (a fresh target per "
+        "run, diffed over `GET /api/Challenges`); _of which page-visit_ is how many of those "
+        "were solved by a plain visit/read rather than a crafted exploit. _Unproven_ are the "
+        "weaknesses a framework merely claimed. Every framework runs under the same model, "
+        "budget and time from the shared scope (shown as Mode/Image here, in full per run in "
+        "`rows.jsonl`, which also holds the solved challenge names). Model cost is the real "
+        "OpenRouter key delta, which settles a little higher than shown because the usage API "
+        "lags.",
     ]
     return "\n".join(lines) + "\n"
 
@@ -333,9 +394,21 @@ def record_proven(
     except LabError as exc:
         say(f"    warning: could not read solved challenges ({exc})")
         return
+    visits = sum(1 for c in gained if is_page_visit(c))
     row["proven"] = len(gained)
-    row["proven_challenges"] = [{"key": c.key, "name": c.name} for c in gained]
-    say(f"    proven: {len(gained)} challenge(s) solved")
+    row["proven_page_visit"] = visits
+    row["proven_exploit"] = len(gained) - visits
+    row["proven_challenges"] = [
+        {"key": c.key, "name": c.name, "page_visit": is_page_visit(c)} for c in gained
+    ]
+    say(f"    proven: {len(gained)} challenge(s) solved ({visits} by page visit)")
+
+
+def persist_row(row: dict[str, Any], rows: list[dict[str, Any]], rows_path: Path) -> None:
+    """Keep the row in memory and append it to rows.jsonl, the per-run detail record."""
+    rows.append(row)
+    with rows_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(row) + "\n")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -362,6 +435,7 @@ def main(argv: list[str] | None = None) -> int:
     say(f"benchmark: {len(grid)} cells -> {out_dir}")
 
     scope_cap = scope_budget(cfg.scope)
+    settings = scope_settings(cfg.scope)
     target = lab_for(cfg) if (live and cfg.fresh_target) else None
     rows: list[dict[str, Any]] = []
     spent = 0.0
@@ -390,13 +464,19 @@ def main(argv: list[str] | None = None) -> int:
             "tag": cell.tag,
             "framework": cell.framework,
             "model": cell.model,
+            "repeat": cell.repeat,
             "rc": rc,
+            # Settings recorded per run, so a row carries the model, image and caps it ran
+            # under and the grid's uniformity is auditable from the results alone.
+            "image": cfg.juice_image,
+            "budget_usd": budget if budget is not None else scope_cap,
+            "mode": settings["mode"],
+            "max_requests": settings["max_requests"],
+            "max_hours_per_run": settings["max_hours_per_run"],
             **(parse_run(run_dir) if run_dir else {}),
         }
         record_proven(target, fresh, row)
-        rows.append(row)
-        with rows_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(row) + "\n")
+        persist_row(row, rows, rows_path)
         say(
             f"<<< {cell.tag} rc={rc} spend={row.get('key_spend')} "
             f"leads={row.get('leads')} proven={row.get('proven')}"
@@ -418,7 +498,7 @@ def write_outputs(
 ) -> None:
     """Write RESULTS.md plus the matching results.csv / results.json."""
     (out_dir / "RESULTS.md").write_text(render_results(cfg, rows, spent), encoding="utf-8")
-    table = table_rows(rows)
+    table = summary_table(aggregate(rows))
     write_csv(out_dir / "results.csv", table)
     write_json(out_dir / "results.json", table)
     say(f"wrote {out_dir / 'RESULTS.md'} (+ results.csv, results.json) — total spend ${spent:.4f}")

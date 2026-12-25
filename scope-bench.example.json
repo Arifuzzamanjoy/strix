@@ -2,6 +2,7 @@
   "engagement": "bench",
   "domains": ["juice.test"],
   "lab_upstreams": {"juice.test": "host.docker.internal:3001"},
+  "exclude_paths": ["/api/Challenges"],
   "valid_until": "2027-12-31",
   "window": {"start": "00:00", "end": "23:59", "timezone": "UTC"},
   "max_hours_per_run": 0.1,

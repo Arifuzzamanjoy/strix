@@ -97,79 +97,120 @@ def sample_rows() -> list[dict[str, object]]:
             "tag": "cairn-deepseek-v4.1-flash-r1",
             "framework": "cairn",
             "model": "openrouter/deepseek/deepseek-v4.1-flash",
+            "repeat": 1,
             "ended": "finished",
             "minutes": 2.3,
             "forwarded": 97,
             "blocked": 0,
             "leads": 11,
             "key_spend": 0.006,
+            "mode": "non-invasive",
+            "image": "bkimminich/juice-shop:v17.1.0",
         }
     ]
 
 
+def proven_rows() -> list[dict[str, object]]:
+    """Two repeats of one framework+model cell that proved different counts."""
+    base = {
+        "framework": "strix",
+        "model": "openrouter/qwen/qwen4-35b-a3b",
+        "mode": "active",
+        "image": "bkimminich/juice-shop:v17.1.0",
+    }
+    return [
+        {**base, "repeat": 1, "proven": 4, "proven_page_visit": 1, "leads": 6, "key_spend": 0.008},
+        {**base, "repeat": 2, "proven": 6, "proven_page_visit": 3, "leads": 10, "key_spend": 0.012},
+    ]
+
+
+def test_aggregate_summarises_repeats() -> None:
+    agg = bench.aggregate(proven_rows())
+    assert len(agg) == 1  # the two repeats collapse into one cell
+    cell = agg[0]
+    assert cell["framework"] == "strix"
+    assert cell["runs"] == 2
+    assert cell["proven_mean"] == pytest.approx(5.0)  # (4 + 6) / 2
+    assert (cell["proven_min"], cell["proven_max"]) == (4, 6)
+    assert cell["page_visit_mean"] == pytest.approx(2.0)  # (1 + 3) / 2
+    assert cell["leads_mean"] == pytest.approx(8.0)  # (6 + 10) / 2
+    assert cell["cost_mean"] == pytest.approx(0.01)  # (0.008 + 0.012) / 2
+    assert cell["mode"] == "active"
+
+
+def test_aggregate_leaves_proven_blank_when_untracked() -> None:
+    # sample_rows() never tracked a fresh target, so there is no proven count to average.
+    cell = bench.aggregate(sample_rows())[0]
+    assert cell["proven_min"] is None
+    assert cell["proven_mean"] == 0.0  # mean of an empty list, rendered blank downstream
+
+
 def test_render_results_table(tmp_path: Path) -> None:
     cfg = bench.load_config(write_config(tmp_path))
-    table = bench.render_results(cfg, sample_rows(), 0.006)
-    # Plain, client-readable headers.
-    assert "| Framework | Model | Run result |" in table
-    assert "Proven flaws (with evidence)" in table
-    assert "Unproven suspicions" in table
-    # Framework and model are split into their own columns.
-    assert "| cairn | deepseek-v4.1-flash | finished |" in table
-    assert "| 97 |" in table
-    assert "Total measured model cost: $0.0060" in table
+    table = bench.render_results(cfg, proven_rows(), 0.02)
+    # Plain, client-readable headers for the aggregated table.
+    assert "| Framework | Model | Runs | Proven (mean) | Proven (range) |" in table
+    assert "Of which page-visit (mean)" in table
+    assert "Unproven (mean)" in table
+    # The provider prefix is dropped and the two repeats are summarised on one line.
+    assert "| strix | qwen4-35b-a3b | 2 | 5.0 | 4-6 | 2.0 |" in table
+    assert "Total measured model cost: $0.0200" in table
 
 
-def test_table_rows_and_exports(tmp_path: Path) -> None:
-    table = bench.table_rows(sample_rows())
-    # The table carries the fixed columns plus an audit-only field for the proven names.
-    assert list(table[0]) == [*bench.COLUMNS, bench.AUDIT_COLUMN]
+def test_summary_table_and_exports(tmp_path: Path) -> None:
+    table = bench.summary_table(bench.aggregate(proven_rows()))
+    assert list(table[0]) == list(bench.SUMMARY_COLUMNS)
     row = table[0]
-    assert row["Framework"] == "cairn"
-    assert row["Model"] == "deepseek-v4.1-flash"  # provider prefix dropped
-    assert row["Requests sent to Juice Shop"] == "97"
-    assert row["Unproven suspicions"] == "11"
-    assert row["Model cost (USD)"] == "0.0060"
-    assert row["Proven flaws (with evidence)"] == ""  # no fresh-target tracking in this row
-    assert row[bench.AUDIT_COLUMN] == ""
+    assert row["Framework"] == "strix"
+    assert row["Model"] == "qwen4-35b-a3b"  # provider prefix dropped
+    assert row["Runs"] == "2"
+    assert row["Proven (mean)"] == "5.0"
+    assert row["Proven (range)"] == "4-6"
+    assert row["Of which page-visit (mean)"] == "2.0"
+    assert row["Unproven (mean)"] == "8.0"
+    assert row["Model cost (mean USD)"] == "0.0100"
+    assert row["Mode"] == "active"
 
     csv_path = tmp_path / "results.csv"
     bench.write_csv(csv_path, table)
     header, first = csv_path.read_text(encoding="utf-8").splitlines()[:2]
-    assert header == ",".join(bench.COLUMNS)  # audit column stays out of the CSV
-    assert "deepseek-v4.1-flash" in first
+    assert header == ",".join(bench.SUMMARY_COLUMNS)
+    assert "qwen4-35b-a3b" in first
 
     json_path = tmp_path / "results.json"
     bench.write_json(json_path, table)
-    loaded = json.loads(json_path.read_text(encoding="utf-8"))
-    assert loaded == table  # results.json keeps the audit field
+    assert json.loads(json_path.read_text(encoding="utf-8")) == table
 
 
-def test_table_rows_shows_proven_count_and_names(tmp_path: Path) -> None:
-    row = {
-        **sample_rows()[0],
-        "proven": 2,
-        "proven_challenges": [
-            {"key": "confidentialDocumentChallenge", "name": "Confidential Document"},
-            {"key": "loginAdminChallenge", "name": "Login Admin"},
-        ],
-    }
-    table = bench.table_rows([row])
-    record = table[0]
-    assert record["Proven flaws (with evidence)"] == "2"  # the count goes in the column
-    assert record[bench.AUDIT_COLUMN] == "Confidential Document; Login Admin"
+def test_summary_blanks_proven_when_untracked() -> None:
+    # A cell with no fresh-target tracking shows blank proven cells, not a false 0.
+    row = bench.summary_table(bench.aggregate(sample_rows()))[0]
+    assert row["Proven (mean)"] == ""
+    assert row["Proven (range)"] == ""
+    assert row["Of which page-visit (mean)"] == ""
+    assert row["Unproven (mean)"] == "11.0"
 
-    # The names reach results.json but not the CSV (which keeps to the fixed columns).
-    bench.write_csv(tmp_path / "r.csv", table)
-    csv_text = (tmp_path / "r.csv").read_text(encoding="utf-8")
-    assert "Confidential Document" not in csv_text
-    bench.write_json(tmp_path / "r.json", table)
-    assert "Confidential Document" in (tmp_path / "r.json").read_text(encoding="utf-8")
 
-    # A count of zero is still shown (the run proved nothing, which is a real result).
-    zero = bench.table_rows([{**sample_rows()[0], "proven": 0, "proven_challenges": []}])[0]
-    assert zero["Proven flaws (with evidence)"] == "0"
-    assert zero[bench.AUDIT_COLUMN] == ""
+def test_single_proven_run_shows_count_as_range() -> None:
+    # One repeat that proved exactly one challenge: mean 1.0 and a collapsed range of "1".
+    row = bench.summary_table(
+        bench.aggregate(
+            [
+                {
+                    "framework": "strix",
+                    "model": "openrouter/a",
+                    "repeat": 1,
+                    "proven": 1,
+                    "proven_page_visit": 0,
+                    "leads": 3,
+                    "key_spend": 0.005,
+                }
+            ]
+        )
+    )[0]
+    assert row["Proven (mean)"] == "1.0"
+    assert row["Proven (range)"] == "1"  # min == max collapses to a single number
+    assert row["Of which page-visit (mean)"] == "0.0"
 
 
 def test_cell_budget_caps_at_remaining_and_then_stops(tmp_path: Path) -> None:
@@ -291,6 +332,10 @@ def test_main_resets_and_counts_proven(tmp_path: Path, monkeypatch: pytest.Monke
     rows = [json.loads(line) for line in (out_dir / "rows.jsonl").read_text().splitlines()]
     assert [r["proven"] for r in rows] == [1, 1]  # each cell proves its own one challenge
     assert rows[0]["proven_challenges"][0]["name"] == "Confidential Document"
+    assert rows[0]["proven_page_visit"] == 0  # a crafted read, not a plain page visit
+    # Two cells on two different models -> two summary rows, each a single proving run.
     results = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
-    assert results[0]["Proven flaws (with evidence)"] == "1"
-    assert results[0][bench.AUDIT_COLUMN] == "Confidential Document"
+    assert {r["Model"] for r in results} == {"a", "b"}
+    assert all(r["Runs"] == "1" for r in results)
+    assert all(r["Proven (mean)"] == "1.0" and r["Proven (range)"] == "1" for r in results)
+    assert all(r["Of which page-visit (mean)"] == "0.0" for r in results)
