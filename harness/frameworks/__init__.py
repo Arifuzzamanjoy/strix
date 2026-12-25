@@ -12,12 +12,17 @@ from importlib import metadata
 
 from harness.frameworks.base import Framework, Manifest, Outcome, RunContext
 from harness.frameworks.cairn import Cairn
+from harness.frameworks.dspy_agent import DspyAgent
 from harness.frameworks.strix import Strix
 
 
 ENTRY_POINT_GROUP = "strix_harness.frameworks"
 
-_BUILTIN: dict[str, type[Framework]] = {Strix.name: Strix, Cairn.name: Cairn}
+_BUILTIN: dict[str, type[Framework]] = {
+    Strix.name: Strix,
+    Cairn.name: Cairn,
+    DspyAgent.name: DspyAgent,
+}
 
 
 def _discovered() -> dict[str, type[Framework]]:

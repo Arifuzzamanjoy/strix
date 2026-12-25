@@ -1,0 +1,154 @@
+"""DSPy adapter: a small pentest agent authored on DSPy (MIT).
+
+The agent (``containers/dspy-agent/runner.py``) runs in one container on the fenced network,
+from a prebuilt image. Its model calls go through the gateway's LLM route, so the key never
+enters the container and spend is capped like Cairn's. DSPy is a model/pipeline substrate,
+not a pentest tool, so the "agent" is the tiny program we author on it. Build the image once:
+
+    docker build -t strix-dspy-agent -f containers/dspy-agent.Dockerfile containers/
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import tarfile
+from typing import TYPE_CHECKING, Any
+
+from docker import errors
+
+from harness.fence import LABEL, LLM_HOST, LLM_PORT
+from harness.frameworks.base import Framework, Manifest, Outcome
+from strix.runtime.docker_connection import connect_docker
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from harness.frameworks.base import RunContext
+
+
+IMAGE = "strix-dspy-agent"
+CONTAINER_PREFIX = "dspy-agent-"
+OUT_FILE = "/out/findings.json"
+SAVED = "dspy-findings.json"
+RECON_BUDGET = 6  # read-only requests the agent makes; also bounded by the scope cap
+
+
+class DspyAgent(Framework):
+    name = "dspy"
+    needs_llm_route = True
+    manifest = Manifest(
+        name="dspy",
+        kind="peer",
+        license="MIT",
+        external=False,
+        commercial_ok=True,
+        homepage="https://github.com/stanfordnlp/dspy",
+    )
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._image = os.environ.get("DSPY_IMAGE", IMAGE)
+        self._mock = os.environ.get("DSPY_MOCK") == "1"
+        self._container: Any = None
+        self._run_dir: Path | None = None
+
+    def problems(self) -> list[str]:
+        try:
+            connect_docker().images.get(self._image)
+        except errors.ImageNotFound:
+            return [f"image missing: {self._image} (build containers/dspy-agent.Dockerfile)"]
+        return []
+
+    def start(self, run: RunContext) -> None:
+        self._run_dir = run.run_dir
+        env = {
+            "TARGET_URL": run.targets[0].url,
+            "AGENT_MODEL": run.model.removeprefix("openrouter/"),
+            "LLM_API_BASE": f"http://{LLM_HOST}:{LLM_PORT}/api/v1",
+            "AGENT_RULES": run.rules(),
+            "AGENT_OUT": OUT_FILE,
+            "AGENT_REQUEST_BUDGET": str(min(RECON_BUDGET, run.scope.max_requests)),
+        }
+        if self._mock:
+            env["AGENT_MOCK"] = "1"
+        self._container = run.fence.client.containers.run(
+            self._image,
+            name=f"{CONTAINER_PREFIX}{run.run_id}",
+            labels={LABEL: run.run_id},
+            network=run.fence.network,
+            mem_limit=run.scope.memory,
+            nano_cpus=int(run.scope.cpus * 1e9),
+            pids_limit=run.scope.pids,
+            environment=env,
+            detach=True,
+        )
+
+    def poll(self) -> int | None:
+        if self._container is None:
+            return 1
+        self._container.reload()
+        if self._container.status != "exited":
+            return None
+        return int(self._container.attrs["State"]["ExitCode"])
+
+    def stop(self) -> None:
+        super().stop()
+        # The fence removes this container next, so copy its log and findings out first.
+        if self._container is not None and self._run_dir is not None:
+            self._save_log(self._run_dir / "framework.log")
+            _copy_out(self._container, self._run_dir / SAVED)
+
+    def _save_log(self, path: Path) -> None:
+        try:
+            path.write_bytes(self._container.logs(stdout=True, stderr=True))
+        except (errors.APIError, OSError):
+            return
+
+    def collect(self, run: RunContext) -> Outcome:
+        data = _read_findings(run.run_dir / SAVED)
+        findings = [item for item in data.get("findings", []) if isinstance(item, dict)]
+        observations = data.get("observations", [])
+        note = (
+            f"DSPy agent made {len(observations)} requests and listed {len(findings)} findings."
+            if data
+            else "DSPy agent wrote no findings."
+        )
+        summary = {"technical_analysis": _format(findings)} if findings else {}
+        return Outcome(summary=summary, findings=findings, leads=len(findings), note=note)
+
+
+def _copy_out(container: Any, destination: Path) -> None:
+    """Copy the single findings file out of the container, best effort."""
+    try:
+        archive, _ = container.get_archive(OUT_FILE)
+        data = b"".join(archive)
+    except (errors.APIError, OSError):
+        return
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data)) as source:
+            member = source.getmembers()[0]
+            handle = source.extractfile(member)
+            content = handle.read() if handle else b""
+    except (tarfile.TarError, OSError, IndexError):
+        return
+    destination.write_bytes(content)
+
+
+def _read_findings(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _format(findings: list[dict[str, Any]]) -> str:
+    lines = []
+    for finding in findings:
+        title = finding.get("title", "(untitled)")
+        severity = finding.get("severity", "unknown")
+        lines.append(f"- [{severity}] {title}")
+    return "\n".join(lines)

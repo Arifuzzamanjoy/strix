@@ -1,4 +1,4 @@
-.PHONY: help install dev-install format lint format-check lint-check type-check security check-all clean pre-commit setup-dev dev viewer wheel tui-build tui-test tui-lint bench bench-dry juice-shop
+.PHONY: help install dev-install format lint format-check lint-check type-check security check-all clean pre-commit setup-dev dev viewer wheel tui-build tui-test tui-lint bench bench-dry juice-shop dspy-image
 
 TUI_BINARY := build/sidecar/strix-tui$(if $(filter Windows_NT,$(OS)),.exe)
 
@@ -30,6 +30,9 @@ BENCH_CONFIG ?= bench.json
 
 juice-shop:
 	bash scripts/juice-shop.sh
+
+dspy-image:
+	docker build -t strix-dspy-agent -f containers/dspy-agent.Dockerfile containers/
 
 bench-dry:
 	uv run --no-sync python -m harness.bench --config $(BENCH_CONFIG) --dry-run
