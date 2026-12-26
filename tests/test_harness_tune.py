@@ -6,16 +6,14 @@ import json
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import Any
+
+import pytest
 
 from harness import tune
 from harness.frameworks.dspy_agent import SAVED as DSPY_FINDINGS
 from harness.lab import Challenge
 from harness.optimize import Feedback, ReflectiveOptimizer, RunConfig, Score
-
-
-if TYPE_CHECKING:
-    import pytest
 
 
 class _FakeLab:
@@ -231,22 +229,16 @@ def test_degraded_rows_are_reported_but_kept_out_of_the_variant_means() -> None:
         tune.Trial("auth", 14, 15, 0.002),
         tune.Trial("auth", 16, 15, 0.002),
     ]
-    assert tune._by_candidate(trials) == [("base", 1, 10.0), ("auth", 2, 15.0)]
+    assert tune._by_candidate(trials) == [
+        ("base", 1, 10.0, 0.0, 0.0),
+        ("auth", 2, 15.0, 0.0, 0.0),
+    ]
     assert tune._base_mean(trials) == 10.0  # not (10 + 4) / 2
     best = (RunConfig(instruction="auth strategy", label="auth"), Score(15, 15, 0.004))
     report = tune.render_report(base_proven=10.0, best=best, trials=trials, spent=0.0055)
     assert "| 2 | base (model failed, not counted) | 4 | 8 |" in report
-    assert "- base: 10.0 over 1 run(s)" in report
-    assert "- auth: 15.0 over 2 run(s)" in report
-
-
-def test_mine_demos_reports_when_there_is_nothing_logged_yet(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(tune, "RUNS_DIR", tmp_path)
-    demos, note = tune.mine_demos([])
-    assert demos == ""
-    assert "no logged attack traces" in note
+    assert "- base: 10.0 proven" in report and "over 1 run(s)" in report
+    assert "- auth: 15.0 proven" in report and "over 2 run(s)" in report
 
 
 def test_mine_demos_builds_the_split_from_logged_runs(
@@ -266,12 +258,14 @@ def test_mine_demos_builds_the_split_from_logged_runs(
             },
         )
     monkeypatch.setattr(tune, "RUNS_DIR", tmp_path)
-    demos, note = tune.mine_demos(["ftp-backup"])
-    payload = json.loads(demos)
-    assert [d["path"] for d in payload["proven"]] == ["/metrics"]  # the ftp family is held out
-    assert payload["rejected"] == []  # the only never-landing attack is held out too
-    assert payload["holdout_families"] == ["ftp-backup"]
-    assert "held out: 2 (ftp-backup)" in note
+    snap = tune.mine_demos(["ftp-backup"])
+    assert snap is not None
+    assert [d["path"] for d in snap.demos["proven"]] == ["/metrics"]  # the ftp family is held out
+    assert snap.demos["rejected"] == []  # the only never-landing attack is held out too
+    assert snap.demos["holdout_families"] == ["ftp-backup"]
+    assert (snap.runs, snap.signatures, snap.train, snap.holdout) == (2, 3, 1, 2)
+    # Held out of the demos, but still scored as dead: waste is waste.
+    assert ("GET", "/ftp/a.bak%00.md") in snap.dead
 
 
 def test_run_dspy_forwards_the_demos_to_the_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -287,3 +281,122 @@ def test_run_dspy_forwards_the_demos_to_the_adapter(monkeypatch: pytest.MonkeyPa
     )
     assert seen["env"]["DSPY_DEMOS"] == '{"proven":[]}'
     assert seen["env"]["DSPY_INSTRUCTION"] == "go"
+
+
+def test_attempts_and_waste_counts_requests_against_the_frozen_dead_set() -> None:
+    dead = {("GET", "/ftp/package.json.bak"), ("GET", "/ftp/encrypt.pyc")}
+    data: dict[str, object] = {
+        "attacks": [
+            {"method": "GET", "path": "/ftp/package.json.bak", "status": 403},
+            {"method": "GET", "path": "/ftp/encrypt.pyc", "status": 403},
+            {"method": "GET", "path": "/metrics", "status": 200},
+            {"method": "GET", "path": "/brand/new", "status": 404},  # refused, but not known dead
+            {"method": "GET", "path": "relative", "status": 200},  # not a target path
+        ]
+    }
+    # A 404 on untried ground is exploration; a 403 on a payload the logs settle is waste.
+    assert tune.attempts_and_waste(data, dead) == (4, 2)
+    assert tune.attempts_and_waste({}, dead) == (0, 0)
+    assert tune.attempts_and_waste(data, set()) == (4, 0)
+
+
+def test_holdout_families_treats_none_as_the_explicit_opt_out() -> None:
+    assert tune.holdout_families(["ftp-backup", "metrics"]) == ["ftp-backup", "metrics"]
+    assert tune.holdout_families(["none"]) == []
+    assert tune.holdout_families([]) == []
+
+
+def test_demos_without_a_holdout_is_refused(capsys: pytest.CaptureFixture[str]) -> None:
+    # The guard that stops the demos being this target's answers must not default to off.
+    with pytest.raises(SystemExit):
+        tune.main(["--demos", "--mock", "--dry-run"])
+    assert "--demos needs --holdout" in capsys.readouterr().err
+
+
+def test_demos_with_holdout_none_is_allowed_and_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(tune, "RUNS_DIR", tmp_path)
+    assert tune.main(["--demos", "--holdout", "none", "--mock", "--dry-run"]) == 0
+    assert "holdout=none" in capsys.readouterr().out
+
+
+def test_demo_dataset_freezes_once_and_reuses_the_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    run = runs / "20261226-010000-dspy-aaaa"
+    run.mkdir()
+    _findings(run, {"attacks": [{"method": "GET", "path": "/metrics", "status": 200}]})
+    monkeypatch.setattr(tune, "RUNS_DIR", runs)
+    frozen = tmp_path / "demos.json"
+
+    first = tune.demo_dataset([], frozen)
+    assert first is not None and frozen.exists()
+    assert first.signatures == 1
+
+    # A later arm runs against a directory that has grown — and must still get the first
+    # dataset, or the two arms were never comparable.
+    grown = runs / "20261226-020000-dspy-bbbb"
+    grown.mkdir()
+    _findings(grown, {"attacks": [{"method": "GET", "path": "/brand/new", "status": 200}]})
+    second = tune.demo_dataset([], frozen)
+    assert second is not None
+    assert second.signatures == 1  # not 2
+    assert second.demos == first.demos
+    assert second.mined_at == first.mined_at
+
+    # Without a file, the same call sees the grown directory instead.
+    unfrozen = tune.demo_dataset([], None)
+    assert unfrozen is not None and unfrozen.signatures == 2
+
+
+def test_demo_dataset_without_logs_runs_without_demos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tune, "RUNS_DIR", tmp_path)
+    assert tune.demo_dataset(["ftp-backup"], None) is None
+    assert tune.mine_demos([]) is None
+
+
+def test_run_once_scores_wasted_requests_against_the_frozen_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _findings(
+        tmp_path,
+        {
+            "model": {"attempted": True, "ok": True, "error": None},
+            "attacks": [
+                {"method": "GET", "path": "/ftp/package.json.bak", "status": 403},
+                {"method": "GET", "path": "/metrics", "status": 200},
+            ],
+        },
+    )
+    lab = _FakeLab([Challenge("a", "Alpha")])
+    monkeypatch.setattr(tune, "run_dspy", lambda *_a, **_k: 0)
+    monkeypatch.setattr(tune, "newest_run", lambda _f, _a: tmp_path)
+    monkeypatch.setattr(tune, "parse_run", lambda _p: {"leads": 2, "gateway_spend": 0.001})
+    tuner = _tuner(lab)
+    tuner.dead = frozenset({("GET", "/ftp/package.json.bak")})
+    score = tuner.run_once(RunConfig(instruction="go", label="base"))
+    assert (score.attempts, score.wasted) == (2, 1)
+    assert (tuner.trials[-1].attempts, tuner.trials[-1].wasted) == (2, 1)
+
+
+def test_report_shows_wasted_requests_per_trial_and_per_variant() -> None:
+    trials = [
+        tune.Trial("base", 3, 8, 0.001, attempts=8, wasted=4),
+        tune.Trial("base", 3, 8, 0.001, attempts=8, wasted=4),
+        tune.Trial("demos", 4, 11, 0.002, attempts=8, wasted=0),
+        tune.Trial("demos", 4, 11, 0.002, attempts=8, wasted=0),
+        tune.Trial("gone", 0, 0, 0.0, skipped=True),
+    ]
+    best = (RunConfig(instruction="with demos", label="demos"), Score(4, 11, 0.004))
+    report = tune.render_report(base_proven=3.0, best=best, trials=trials, spent=0.006)
+    assert "| Wasted requests |" in report
+    assert "| 1 | base | 3 | 8 | 4/8 |" in report
+    assert "| 3 | demos | 4 | 11 | 0/8 |" in report
+    assert "| 5 | gone (skipped) | 0 | 0 | — |" in report  # no requests, so no rate
+    assert "- base: 3.0 proven, 4.0/8.0 wasted over 2 run(s)" in report
+    assert "- demos: 4.0 proven, 0.0/8.0 wasted over 2 run(s)" in report

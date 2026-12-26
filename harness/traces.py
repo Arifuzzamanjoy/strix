@@ -12,8 +12,15 @@ This module turns those logs into demos and a held-out split:
 * ``load_traces`` reads every run's attack records,
 * ``aggregate`` collapses them per (method, path) signature with a landed rate,
 * ``family`` labels a signature by the kind of flaw it goes after,
-* ``build_dataset`` splits the signatures by family into train and held-out, and
-* ``demos`` renders the train side as few-shot material for the agent.
+* ``build_dataset`` splits the signatures by family into train and held-out,
+* ``demos`` renders the train side as few-shot material for the agent, and
+* ``snapshot``/``save_snapshot``/``load_snapshot`` freeze the whole thing to a file.
+
+Freezing matters more than it sounds. The logs grow with every run, including the runs an
+experiment is measuring: mining the same directory before and after one tuning arm gave 43 and
+then 57 signatures, so two arms "with demos" were not given the same demos. A snapshot pins the
+dataset — demos and the known-bad set scoring reads — so arms are comparable and a report can
+say which dataset produced it.
 
 The split is **by family, not at random**, and that is the point. Demos drawn from the target's
 own proven payloads are the fastest way to overfit one target: a model handed the catalog's
@@ -28,12 +35,13 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Collection, Iterable, Sequence
     from pathlib import Path
 
 
@@ -207,6 +215,95 @@ def demos(dataset: Dataset) -> dict[str, Any]:
         ],
         "holdout_families": list(dataset.holdout_families),
     }
+
+
+def known_bad(signatures: Sequence[Signature]) -> frozenset[tuple[str, str]]:
+    """Signatures the logs record as never having landed, over the whole mined set.
+
+    Deliberately **not** restricted to the train side. A request spent on a payload the logs
+    settle as dead is waste whether or not that family was held out of the demos, and keeping
+    one definition for every arm is what makes the arms comparable.
+    """
+    return frozenset((s.method, s.path) for s in signatures if s.attempts and not s.landed)
+
+
+def wasted(dead: Collection[tuple[str, str]], attempted: Iterable[tuple[str, str]]) -> int:
+    """How many of a run's requests went to payloads already recorded as dead."""
+    return sum(1 for item in attempted if item in dead)
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """A frozen mined dataset: the demos handed over, and the dead set scoring reads."""
+
+    mined_at: str
+    runs: int
+    signatures: int
+    train: int
+    holdout: int
+    holdout_families: tuple[str, ...]
+    demos: dict[str, Any]
+    dead: tuple[tuple[str, str], ...]
+
+
+def snapshot(dataset: Dataset, signatures: Sequence[Signature], *, runs: int) -> Snapshot:
+    """Freeze a dataset, with the provenance a report needs to say where it came from."""
+    return Snapshot(
+        mined_at=datetime.now(UTC).isoformat(timespec="seconds"),
+        runs=runs,
+        signatures=len(signatures),
+        train=len(dataset.train),
+        holdout=len(dataset.holdout),
+        holdout_families=dataset.holdout_families,
+        demos=demos(dataset),
+        dead=tuple(sorted(known_bad(signatures))),
+    )
+
+
+def save_snapshot(snap: Snapshot, path: Path) -> None:
+    """Write a snapshot so later arms reuse the same dataset instead of re-mining a bigger one."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(asdict(snap), indent=2) + "\n", encoding="utf-8")
+
+
+def load_snapshot(path: Path) -> Snapshot:
+    """Read a frozen dataset back. Raises ``ValueError`` if the file is not one."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{path}: not a readable demo snapshot ({exc})") from exc
+    if not isinstance(raw, dict) or not isinstance(raw.get("demos"), dict):
+        # A ValueError, not a TypeError: the file is the wrong *contents*, and one
+        # except clause should cover both ways a snapshot file can be unusable.
+        raise ValueError(f"{path}: not a demo snapshot (no 'demos' object)")  # noqa: TRY004
+    dead = raw.get("dead")
+    pairs = [
+        (str(item[0]), str(item[1]))
+        for item in (dead if isinstance(dead, list) else [])
+        if isinstance(item, (list, tuple)) and len(item) == 2
+    ]
+    return Snapshot(
+        mined_at=str(raw.get("mined_at", "")),
+        runs=int(raw.get("runs", 0)),
+        signatures=int(raw.get("signatures", 0)),
+        train=int(raw.get("train", 0)),
+        holdout=int(raw.get("holdout", 0)),
+        holdout_families=tuple(str(x) for x in raw.get("holdout_families", ())),
+        demos=raw["demos"],
+        dead=tuple(pairs),
+    )
+
+
+def render_snapshot(snap: Snapshot) -> str:
+    """A short human summary of a frozen dataset, for the tuning report."""
+    proven = len(snap.demos.get("proven", []))
+    rejected = len(snap.demos.get("rejected", []))
+    return (
+        f"mined {snap.runs} run(s) at {snap.mined_at} · {snap.signatures} signatures "
+        f"({snap.train} train, {snap.holdout} held out: "
+        f"{', '.join(snap.holdout_families) or 'none'})\n"
+        f"demos: {proven} proven, {rejected} rejected · {len(snap.dead)} dead payloads scored"
+    )
 
 
 def coverage(signatures: Sequence[Signature], attempted: Iterable[tuple[str, str]]) -> float:

@@ -275,14 +275,26 @@ into `(method, path)` signatures with a landed rate, groups them into flaw famil
 splits the families into train and held out. The train side becomes the demos the agent is
 seeded with (`--demos`), the held-out families are the part of the target it is handed no
 answers for (`--holdout ftp-backup`, repeatable) — without that split, demos drawn from a
-target's own proven payloads are simply the fastest way to overfit it. Per-family scores also
-feed `pareto_frontier`, so a strategy that uniquely cracks one family is not averaged away.
-Runs whose model step failed are marked invalid and kept out of a candidate's mean, since they
-measured the fallback catalog rather than the instruction.
+target's own proven payloads are simply the fastest way to overfit it, so `--demos` refuses to
+run without a `--holdout` (`--holdout none` asks for no holdout on purpose). Per-family scores
+also feed `pareto_frontier`, so a strategy that uniquely cracks one family is not averaged
+away. Runs whose model step failed are marked invalid and kept out of a candidate's mean,
+since they measured the fallback catalog rather than the instruction.
+
+**Freeze the dataset for a comparison.** The logs grow with every trial, so mining on demand
+gives each arm a different trainset — 38 runs at one arm, 41 by the next. `--demos-file PATH`
+writes the mined dataset once and reuses it byte for byte afterwards, and the report states
+which dataset produced it.
+
+**Wasted requests are scored next to proven.** Each trial reports how many of its requests went
+to payloads the frozen dataset records as never having landed. On a target where proven barely
+moves (3 against 4), that number moved 4-of-8 to 0-of-8 — it is the sensitive half of the
+measurement, so the report carries it per trial and per variant.
 
 ```bash
 uv run --no-sync python -m harness.tune --mock --optimizer reflective \
-  --credit beyond-catalog --demos --holdout ftp-backup     # no spend
+  --credit beyond-catalog --demos --holdout ftp-backup \
+  --demos-file demos.json                                 # no spend
 ```
 
 ## Try it on a local app

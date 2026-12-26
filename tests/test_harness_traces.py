@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
+import pytest
+
 from harness import traces
 
 
@@ -119,3 +121,74 @@ def test_render_summarises_the_split() -> None:
     assert "train signatures: 1" in text
     assert "held out: 1 (ftp-backup)" in text
     assert "/always" in text
+
+
+def test_known_bad_spans_the_whole_set_not_just_the_train_side() -> None:
+    signatures = [
+        traces.Signature("GET", "/metrics", 5, 5),
+        traces.Signature("GET", "/api/Users", 4, 0),
+        traces.Signature("GET", "/ftp/a.bak", 9, 0),  # held out below, still dead
+        traces.Signature("GET", "/maybe", 4, 2),
+    ]
+    dead = traces.known_bad(signatures)
+    # A request spent on a dead payload is waste whether or not its family was held out, and one
+    # definition across every arm is what makes the arms comparable.
+    assert dead == {("GET", "/api/Users"), ("GET", "/ftp/a.bak")}
+    assert traces.wasted(dead, [("GET", "/ftp/a.bak"), ("GET", "/metrics"), ("GET", "/new")]) == 1
+    assert traces.wasted(dead, []) == 0
+
+
+def test_snapshot_round_trips_through_a_file(tmp_path: Path) -> None:
+    signatures = [
+        traces.Signature("GET", "/metrics", 9, 9),
+        traces.Signature("GET", "/ftp/a.bak", 9, 0),
+        traces.Signature("GET", "/api/Users", 4, 0),
+    ]
+    dataset = traces.build_dataset(signatures, ["ftp-backup"])
+    snap = traces.snapshot(dataset, signatures, runs=12)
+    path = tmp_path / "nested" / "demos.json"
+    traces.save_snapshot(snap, path)
+
+    back = traces.load_snapshot(path)
+    assert back.runs == 12
+    assert back.signatures == 3
+    assert (back.train, back.holdout) == (2, 1)
+    assert back.holdout_families == ("ftp-backup",)
+    assert back.demos == snap.demos
+    # The dead set is frozen with the demos, so scoring and seeding read one dataset.
+    assert set(back.dead) == {("GET", "/ftp/a.bak"), ("GET", "/api/Users")}
+    assert back.mined_at == snap.mined_at
+
+
+def test_load_snapshot_rejects_a_file_that_is_not_one(tmp_path: Path) -> None:
+    missing = tmp_path / "nope.json"
+    with pytest.raises(ValueError, match="not a readable demo snapshot"):
+        traces.load_snapshot(missing)
+
+    junk = tmp_path / "junk.json"
+    junk.write_text("not json at all", encoding="utf-8")
+    with pytest.raises(ValueError, match="not a readable demo snapshot"):
+        traces.load_snapshot(junk)
+
+    wrong = tmp_path / "wrong.json"
+    wrong.write_text(json.dumps({"hello": "world"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="not a demo snapshot"):
+        traces.load_snapshot(wrong)
+
+
+def test_load_snapshot_tolerates_a_malformed_dead_entry(tmp_path: Path) -> None:
+    path = tmp_path / "demos.json"
+    path.write_text(
+        json.dumps({"demos": {"proven": []}, "dead": [["GET", "/ok"], ["GET"], "nope", None]}),
+        encoding="utf-8",
+    )
+    assert traces.load_snapshot(path).dead == (("GET", "/ok"),)
+
+
+def test_render_snapshot_states_where_the_dataset_came_from() -> None:
+    signatures = [traces.Signature("GET", "/metrics", 9, 9), traces.Signature("GET", "/x", 3, 0)]
+    snap = traces.snapshot(traces.build_dataset(signatures, ["other-get"]), signatures, runs=30)
+    text = traces.render_snapshot(snap)
+    assert "mined 30 run(s)" in text
+    assert "2 signatures (1 train, 1 held out: other-get)" in text
+    assert "1 dead payloads scored" in text

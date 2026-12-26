@@ -263,3 +263,17 @@ def test_reflective_optimizer_best_falls_back_to_plain_best_without_per_instance
     assert opt.frontier() == set()
     best = opt.best()
     assert best is not None and best[0].label == "hint"
+
+
+def test_mean_score_averages_wasted_requests_over_valid_repeats_only() -> None:
+    mean = mean_score(
+        [
+            Score(proven=3, cost_usd=0.001, attempts=8, wasted=4),
+            Score(proven=4, cost_usd=0.002, attempts=8, wasted=0),
+            # A failed model step made no requests at all; counting it would halve the waste rate.
+            Score(proven=3, cost_usd=0.001, attempts=0, wasted=0, valid=False),
+        ]
+    )
+    assert mean.attempts == 8.0
+    assert mean.wasted == 2.0
+    assert mean.proven == 3.5

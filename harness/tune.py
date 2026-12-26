@@ -55,7 +55,7 @@ from harness.optimize import (
 
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Collection, Sequence
 
 
 # The hill climb starts from a plain instruction and tries one strategy hint per step, then
@@ -71,6 +71,9 @@ DEFAULT_REFINEMENTS = (
     "Prioritize exposed files, backups, metrics and metadata endpoints.",
 )
 
+# The explicit opt-out for ``--holdout``: demos drawn from every family, nothing kept back.
+NO_HOLDOUT = "none"
+
 
 @dataclass(frozen=True)
 class Trial:
@@ -84,9 +87,41 @@ class Trial:
     # The model step failed, so this row measured the fallback and not the instruction. It is
     # reported (the money was spent) but kept out of the candidate's mean.
     degraded: bool = False
+    # Requests this run made, and how many went to payloads the frozen dataset records as dead.
+    attempts: int = 0
+    wasted: int = 0
 
 
-def score_from(proven: int, info: dict[str, object], *, valid: bool = True) -> Score:
+def attempts_and_waste(
+    data: dict[str, object], dead: Collection[tuple[str, str]]
+) -> tuple[int, int]:
+    """How many requests the run made, and how many were spent on known-dead payloads.
+
+    Measured against the frozen snapshot, not against a freshly mined set, so every arm of a
+    comparison is judged by the same dataset even as the log directory keeps growing.
+    """
+    attacks = data.get("attacks")
+    if not isinstance(attacks, list):
+        return 0, 0
+    tried: list[tuple[str, str]] = []
+    for item in attacks:
+        if not isinstance(item, dict):
+            continue
+        path = str(item.get("path") or "")
+        if not path.startswith("/"):
+            continue
+        tried.append((str(item.get("method") or "GET").upper(), path))
+    return len(tried), traces.wasted(dead, tried)
+
+
+def score_from(
+    proven: int,
+    info: dict[str, object],
+    *,
+    valid: bool = True,
+    attempts: int = 0,
+    wasted: int = 0,
+) -> Score:
     """Build the shared score from a run's proven count and its parsed result.
 
     Cost is the gateway's own per-response figure (immediate and exact for this run), falling
@@ -104,6 +139,8 @@ def score_from(proven: int, info: dict[str, object], *, valid: bool = True) -> S
         cost_usd=float(cost)
         if isinstance(cost, (int, float)) and not isinstance(cost, bool)
         else 0.0,
+        attempts=attempts,
+        wasted=wasted,
         valid=valid,
     )
 
@@ -244,6 +281,9 @@ class Tuner:
     reflect: bool = False
     # Attack demos mined from earlier runs' logs, as JSON; empty for an unseeded run.
     demos: str = ""
+    # Payloads the frozen dataset records as never landing. Scoring reads this, not a freshly
+    # mined set, so arms stay comparable while the log directory keeps growing underneath.
+    dead: frozenset[tuple[str, str]] = frozenset()
     optimizer: Optimizer | None = None
     # Running total of this run's real model spend, summed from each trial's gateway figure.
     # Immediate and exact, so the budget guard never overshoots waiting on the account meter.
@@ -285,7 +325,10 @@ class Tuner:
             self.trials.append(Trial(config.label, 0, 0, 0.0, skipped=True))
             return Score(proven=0)
         worked = model_worked(run_dir)
-        score = score_from(self._credited(gained), info, valid=worked)
+        attempts, wasted = attempts_and_waste(_agent_findings(run_dir), self.dead)
+        score = score_from(
+            self._credited(gained), info, valid=worked, attempts=attempts, wasted=wasted
+        )
         self.spent_gateway += score.cost_usd
         self.trials.append(
             Trial(
@@ -294,13 +337,15 @@ class Tuner:
                 int(score.leads),
                 score.cost_usd,
                 degraded=not worked,
+                attempts=attempts,
+                wasted=wasted,
             )
         )
         self._observe(config, run_dir, score)
         note = "" if worked else "  [model step failed: not counted as a measurement]"
         say(
             f"<<< {config.label}: proven={int(score.proven)} leads={int(score.leads)} "
-            f"cost=${score.cost_usd:.4f}{note}"
+            f"wasted={wasted}/{attempts} cost=${score.cost_usd:.4f}{note}"
         )
         return score
 
@@ -332,22 +377,37 @@ class Tuner:
         return min(self.scope_cap, max(0.0, self.stop_at - spent))
 
 
-def _by_candidate(trials: list[Trial]) -> list[tuple[str, int, float]]:
-    """Group the per-run trials by variant, keeping first-seen order: (label, runs, mean proven).
+def _by_candidate(trials: list[Trial]) -> list[tuple[str, int, float, float, float]]:
+    """Group the per-run trials by variant: (label, runs, mean proven, mean wasted, attempts).
 
     With repeats each variant runs several times; the optimizer ranks on the mean, so the report
-    shows it, and a single lucky run is not read as the variant's score.
+    shows it, and a single lucky run is not read as the variant's score. Wasted requests travel
+    alongside because they are the half of the measurement that actually moves on a target where
+    proven is close to saturated.
     """
     order: list[str] = []
-    runs: dict[str, list[int]] = {}
+    runs: dict[str, list[Trial]] = {}
     for t in trials:
         if t.skipped or t.degraded:  # a degraded row measured the fallback, not the instruction
             continue
         if t.label not in runs:
             runs[t.label] = []
             order.append(t.label)
-        runs[t.label].append(t.proven)
-    return [(label, len(runs[label]), sum(runs[label]) / len(runs[label])) for label in order]
+        runs[t.label].append(t)
+    out: list[tuple[str, int, float, float, float]] = []
+    for label in order:
+        rows = runs[label]
+        n = len(rows)
+        out.append(
+            (
+                label,
+                n,
+                sum(t.proven for t in rows) / n,
+                sum(t.wasted for t in rows) / n,
+                sum(t.attempts for t in rows) / n,
+            )
+        )
+    return out
 
 
 def render_report(
@@ -361,8 +421,8 @@ def render_report(
         f"proven after (best): {score.proven:g}",
         f"Best instruction: {config.instruction}",
         "",
-        "| # | Variant | Proven | Unproven | Cost (USD) |",
-        "|--:|---|--:|--:|--:|",
+        "| # | Variant | Proven | Unproven | Wasted requests | Cost (USD) |",
+        "|--:|---|--:|--:|--:|--:|",
     ]
     for i, t in enumerate(trials, 1):
         label = t.label
@@ -370,12 +430,22 @@ def render_report(
             label = f"{t.label} (skipped)"
         elif t.degraded:
             label = f"{t.label} (model failed, not counted)"
-        lines.append(f"| {i} | {label} | {t.proven} | {t.leads} | {t.cost_usd:.4f} |")
+        waste = f"{t.wasted}/{t.attempts}" if t.attempts else "—"
+        lines.append(f"| {i} | {label} | {t.proven} | {t.leads} | {waste} | {t.cost_usd:.4f} |")
     candidates = _by_candidate(trials)
     if len(candidates) < len([t for t in trials if not (t.skipped or t.degraded)]):
-        lines += ["", "By variant (mean proven over repeats):", ""]
-        lines += [f"- {label}: {mean:.1f} over {n} run(s)" for label, n, mean in candidates]
-    lines += ["", f"**Total measured model cost: ${spent:.4f}.**"]
+        lines += ["", "By variant (means over repeats):", ""]
+        lines += [
+            f"- {label}: {proven:.1f} proven, {waste:.1f}/{tried:.1f} wasted over {n} run(s)"
+            for label, n, proven, waste, tried in candidates
+        ]
+    lines += [
+        "",
+        "Wasted requests are those spent on payloads the frozen dataset records as never "
+        "having landed — the sensitive half of the measurement where proven is saturated.",
+        "",
+        f"**Total measured model cost: ${spent:.4f}.**",
+    ]
     return "\n".join(lines) + "\n"
 
 
@@ -416,18 +486,54 @@ def _base_mean(trials: list[Trial]) -> float:
     return sum(base) / len(base) if base else 0.0
 
 
-def mine_demos(holdout_families: Sequence[str]) -> tuple[str, str]:
-    """Mine attack demos from the runs already logged here, holding whole families out.
+def holdout_families(chosen: Sequence[str]) -> list[str]:
+    """The families to hold out, with ``none`` meaning the deliberate no-holdout setting.
 
-    Returns the JSON the agent consumes and a human summary for the report. Demos come from the
-    train side only, so a held-out family is a part of the target the model is handed no answers
-    for — the difference between a demo set that transfers and one that pastes in the catalog.
+    ``--demos`` requires a ``--holdout``, because demos mined from a target's own proven
+    payloads with nothing held back are simply that target's answers pasted into the prompt.
+    ``--holdout none`` still allows it — it just has to be asked for by name.
     """
-    signatures = traces.aggregate(traces.load_traces(RUNS_DIR))
+    return [f for f in chosen if f != NO_HOLDOUT]
+
+
+def mine_demos(holdout_families: Sequence[str]) -> traces.Snapshot | None:
+    """Mine the runs logged here into a frozen dataset, holding whole families out.
+
+    Demos come from the train side only, so a held-out family is a part of the target the model
+    is handed no answers for — the difference between a demo set that transfers and one that
+    pastes in the catalog. ``None`` when nothing has been logged yet.
+    """
+    runs = traces.load_traces(RUNS_DIR)
+    signatures = traces.aggregate(runs)
     if not signatures:
-        return "", "no logged attack traces to mine"
+        return None
     dataset = traces.build_dataset(signatures, holdout_families)
-    return json.dumps(traces.demos(dataset)), traces.render(dataset)
+    return traces.snapshot(dataset, signatures, runs=len({t.run for t in runs}))
+
+
+def demo_dataset(holdout_families: Sequence[str], path: Path | None) -> traces.Snapshot | None:
+    """The dataset for this run: a frozen snapshot if one exists, else mine and freeze one.
+
+    Mining on demand re-reads a directory that every trial adds to, so two arms of the same
+    comparison get different demos — measured here as 43 signatures growing to 57 across one
+    afternoon. With ``path`` the first run writes the snapshot and every later run reuses it
+    byte for byte, which is what makes an A/B an A/B.
+    """
+    if path is not None and path.exists():
+        snap = traces.load_snapshot(path)
+        say(f"using frozen demo dataset {path}:\n{traces.render_snapshot(snap)}")
+        return snap
+    mined = mine_demos(holdout_families)
+    if mined is None:
+        say("no logged attack traces to mine; running without demos")
+        return None
+    if path is not None:
+        traces.save_snapshot(mined, path)
+        say(f"froze demo dataset to {path}:\n{traces.render_snapshot(mined)}")
+    else:
+        say(f"mined demos from logged runs:\n{traces.render_snapshot(mined)}")
+        say("    note: not frozen — pass --demos-file to pin this dataset for later arms")
+    return mined
 
 
 def tune(args: argparse.Namespace) -> tuple[int, str]:
@@ -446,6 +552,7 @@ def tune(args: argparse.Namespace) -> tuple[int, str]:
             f"  optimizer={args.optimizer} catalog={'on' if catalog else 'off'} "
             f"credit={args.credit} reason={args.reason} reflect={'on' if reflect else 'off'} "
             f"demos={'on' if args.demos else 'off'}"
+            + (f" holdout={','.join(args.holdout)}" if args.demos else "")
         )
         return 0, ""
 
@@ -454,10 +561,17 @@ def tune(args: argparse.Namespace) -> tuple[int, str]:
     if live and baseline is None:
         say("warning: could not read the key's spend; relying on the per-run gateway cap only")
 
-    demos, demo_note = ("", "")
+    demos, dead = "", frozenset[tuple[str, str]]()
     if args.demos:
-        demos, demo_note = mine_demos(args.holdout)
-        say(f"mined demos from logged runs:\n{demo_note}")
+        families = holdout_families(args.holdout)
+        if not families:
+            say(
+                "warning: --holdout none — the demos cover every family, so a gain here cannot "
+                "be told apart from overfitting to this target"
+            )
+        snap = demo_dataset(families, args.demos_file)
+        if snap is not None:
+            demos, dead = json.dumps(snap.demos), frozenset(snap.dead)
 
     lab = JuiceShop()
     floor: frozenset[str] = frozenset()
@@ -482,6 +596,7 @@ def tune(args: argparse.Namespace) -> tuple[int, str]:
         reason=args.reason,
         reflect=reflect,
         demos=demos,
+        dead=dead,
         optimizer=optimizer,
     )
     best = optimize(optimizer, tuner.run_once, steps, repeats=args.repeats)
@@ -540,7 +655,14 @@ def main(argv: list[str] | None = None) -> int:
         action="append",
         default=[],
         metavar="FAMILY",
-        help="attack family to hold out of the demos (repeatable), e.g. ftp-backup",
+        help="attack family to hold out of the demos (repeatable, required with --demos), "
+        "e.g. ftp-backup; 'none' asks for no holdout on purpose",
+    )
+    parser.add_argument(
+        "--demos-file",
+        type=Path,
+        metavar="PATH",
+        help="freeze the mined dataset here and reuse it, so arms share one dataset",
     )
     parser.add_argument("--mock", action="store_true", help="no model call, no spend")
     parser.add_argument("--dry-run", action="store_true", help="print the plan and exit")
@@ -550,6 +672,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cost-penalty", type=float, default=0.0)
     parser.add_argument("--out", type=Path, help="write the report here as well as to stdout")
     args = parser.parse_args(argv)
+    if args.demos and not args.holdout:
+        parser.error(
+            "--demos needs --holdout FAMILY (e.g. --holdout ftp-backup): with nothing held "
+            "back the demos are this target's own answers pasted into the prompt, and a gain "
+            "cannot be told apart from overfitting. Use --holdout none to ask for that anyway."
+        )
 
     rc, report = tune(args)
     if report:

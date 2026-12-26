@@ -47,6 +47,12 @@ class Score:
     proven: float
     leads: float = 0.0
     cost_usd: float = 0.0
+    # Requests the run spent, and how many of those went to payloads the mined dataset already
+    # records as dead (see ``harness/traces.py``). Proven barely moves on a saturated target —
+    # 3 against 4 — while wasted requests moved 4-of-8 to 0-of-8 on the same comparison, so this
+    # is the sensitive half of the measurement and is reported next to the objective.
+    attempts: float = 0.0
+    wasted: float = 0.0
     # False when the run was not a measurement of the configuration — the model step failed and
     # the agent fell back to its deterministic catalog (or to recon alone). Such a run still
     # reports a proven count, so without this flag it is averaged into a candidate's mean as
@@ -98,6 +104,8 @@ def mean_score(scores: Sequence[Score]) -> Score:
         proven=sum(s.proven for s in measured) / n,
         leads=sum(s.leads for s in measured) / n,
         cost_usd=spent,
+        attempts=sum(s.attempts for s in measured) / n,
+        wasted=sum(s.wasted for s in measured) / n,
     )
 
 

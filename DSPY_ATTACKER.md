@@ -257,10 +257,26 @@ only one to crack the ftp backup filter survives instead of being discarded for 
 GEPA's own selection argument (arXiv:2507.19457), which is also why the per-instance scores
 are carried on `Feedback` alongside the scalar.
 
+**The dataset is frozen per comparison.** Mining on demand re-reads a directory every trial
+adds to, so two arms of the same A/B get different demos: mining before and after one
+afternoon's arms gave 43 signatures and then 57, and 38 runs and then 41. `--demos-file PATH`
+writes the mined dataset once — demos, the held-out families, and the dead set scoring reads —
+and every later arm reuses it byte for byte, with the provenance printed into the report.
+
+**The guard is not optional.** `--demos` with no `--holdout` is the overfit configuration (57
+train signatures, nothing kept back), so it is refused rather than silently allowed.
+`--holdout none` still gets you there, and says so in the run's output.
+
+**Wasted requests are scored.** Each trial now reports how many of its requests went to payloads
+the frozen dataset records as never having landed, per trial and per variant mean. That is the
+measurement that actually moves here: proven went 3 → 4 between arms while wasted requests went
+4-of-8 → 0-of-8 on the same comparison, and the second number was the one found by hand.
+
 ```bash
-# mine demos from the runs already logged here, holding one family out
+# mine demos from the runs already logged here, hold one family out, and freeze the dataset
 uv run --no-sync python -m harness.tune --scope scope-tune-active.json --mock \
-  --optimizer reflective --credit beyond-catalog --demos --holdout ftp-backup
+  --optimizer reflective --credit beyond-catalog --demos --holdout ftp-backup \
+  --demos-file demos.json
 ```
 
 ### What the live check measured
@@ -291,6 +307,12 @@ answer, which is why `--holdout` is a repeatable flag and the report prints the 
 
 The arm-B cost is the other honest number: $0.0150 against arm A's $0.0026. Demos lengthen every
 prompt, and the one failed run in that arm paid for all three retry attempts before giving up.
+
+One more caveat on that table, which is why `--demos-file` exists: these three arms were run
+before the dataset could be frozen, so each mined a log directory the previous arm had just
+grown (34 train signatures at arm B, 33 at arm C, 27 at the probe before them). The direction is
+clear enough to act on; the numbers are not a controlled comparison, and the rerun should pass
+`--demos-file` so that it is.
 
 What is deliberately *not* claimed: none of this makes Juice Shop a sufficient benchmark. A
 2026 survey of LLM pentest evaluation calls Juice Shop, WebGoat and DVWA "unsuitable for
