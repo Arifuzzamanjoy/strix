@@ -323,6 +323,44 @@ evaluating advanced systems" (<https://arxiv.org/pdf/2508.20816>), and a held-ou
 one target is a weaker control than a second target would be. It is the control that is
 available here, and it is honest about what it measures.
 
+### The blind baseline (browser in the loop)
+
+With the browser wired into the ReAct loop (`browse`/`interact` alongside `http_get`/`http_post`),
+a blind baseline measures what the model lands on its own: `--catalog off` (no deterministic
+exploits), `--reason react`, the generic base instruction, no demos, `deepseek-v4.1-flash`,
+active scope, a fresh Juice Shop per run. Five repeats, plus a pilot run.
+
+| Run | Proven | Unproven (leads) | Browser tool calls | Cost |
+| --- | ---: | ---: | ---: | ---: |
+| pilot | 4 | 10 | 0 | $0.0025 |
+| 1 | 2 | 3 | 0 | $0.0012 |
+| 2 | 2 | 8 | 1 | $0.0008 |
+| 3 | 2 | 5 | 0 | $0.0009 |
+| 4 | 5 | 11 | 0 | $0.0016 |
+| 5 | 4 | 8 | 1 | $0.0017 |
+
+Over the five repeats: **mean 3.0 proven, range 2–5**; the pilot's 4 sits inside that. Total live
+spend for all six runs was **$0.0087** (settled key-meter delta, matching the gateway sum).
+
+Two proven come for free from recon on every run: `GET /ftp/acquisitions.md` (the confidential
+document) and the unauthenticated product-search endpoint are fetched during recon and the target
+marks them solved before the model acts — which is why the two runs where the model emitted
+findings without calling a tool still scored 2. The runs that reached 4–5 are the ones where the
+model drove SQL injection in product search (`q=test' UNION SELECT id,email,password,… FROM Users--`,
+giving the schema and credentials) and a SQLi login (`POST /rest/user/login`). The browser was
+available in the loop on every run (it renders the recon page) and the model chose to drive
+`browse` itself on two of six runs; the proofs that landed were server-side, which is what the
+catalog-off reachable set on this target rewards.
+
+The comparison is the deterministic floor the catalog proves on the same active scope: **17**
+(and **10** under a non-invasive scope), measured for free by a mock run. So a blind model reaches
+roughly a sixth to a third of what the hand-written catalog proves — the catalog exists precisely
+because a model left to itself leaves most of the known-solvable set untouched. The honest read is
+that the browser widens *reach* (client-side flaws are now addressable) without, on this target's
+catalog-off set, raising proven above the server-side SQLi/recon the model already finds; a target
+with real stored/reflected XSS in its catalog-off reachable set is where the browser tools would
+move the number, and is the next control worth adding.
+
 ## 10. References
 
 Gathered from the DSPy project and a web/arXiv/GitHub search on DSPy optimization and
