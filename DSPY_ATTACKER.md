@@ -183,7 +183,122 @@ needs to demonstrate lift is headroom above the floor.
   active scope. The default stays non-invasive for safety; promoting the active scope to the
   documented default for the DSPy comparison is a decision, not a code change.
 
-## 8. References
+## 8. What the logged runs actually show
+
+With 30 dspy runs on disk (a 20-repeat benchmark cell, six tuning trials, earlier probes) the
+loop can be audited against its own data rather than argued about. Three findings, worst first.
+
+**The model contributed nothing the catalog had not already proved.** Across all 20 repeats of
+the benchmark cell, proven was **10 every single time — stdev 0.000 — and the same ten
+challenges each time**. Unproven leads swung 8–19 (stdev 4.02) and cost swung $0.0009–$0.0048,
+so the model was doing *something* and being paid for it, but the thing being optimized was a
+constant. An optimizer ranking candidates on a flat objective is ranking noise.
+
+**Half the runs had no model in them and still looked healthy.** 10 of the 20 benchmark runs
+and 2 of the 6 live tuning trials died with `AdapterParseError: The LM returned an empty or
+null response`. Every one of those runs still reported a proven count, because the
+deterministic catalog carries it, so nothing in the report said the instruction had never been
+tested. In the live tuning check the two dead trials were averaged into candidate means as if
+they were measurements; dropping them changes the ranking outright (base 3.0 → reflect-A 4.0 →
+reflect-B 5.0, instead of 2.5 / 4.0 / 3.5). The cause is not the model: DSPy's JSON adapter
+path sets `response_format`, and a reasoning model answering under that returns its text in
+the reasoning field with `content` empty
+([stanfordnlp/dspy#8264](https://github.com/stanfordnlp/dspy/issues/8264),
+[vllm#41132](https://github.com/vllm-project/vllm/issues/41132)).
+
+**The agent keeps paying to rediscover things its own logs already settle.** Mining the 30
+runs gives 280 attack records, 248 landed, over 43 distinct `(method, path)` signatures — of
+which 13 never landed once. The sharpest example: `GET /ftp/package.json.bak%2500.md` landed
+**25 of 25** attempts, while the raw-null-byte `%00.md` spelling of the same attack landed
+**0 of 7**. That is a fact the logs have established beyond doubt and the agent re-learns, at
+cost, on every run.
+
+## 9. Data-centric optimization
+
+The fixes follow from the three findings, and are data-centric in the literal sense: the
+trainset is the harness's own logs.
+
+**`harness/traces.py` — the logs as a labelled dataset.** `load_traces` reads every run's
+attack records, `aggregate` collapses them per `(method, path)` with a landed rate, `family`
+labels each signature by the flaw it goes after, and `build_dataset` splits the signatures
+**by family** into train and held out. `demos` renders the train side as two lists — payloads
+this target class has always acted on, and payloads it has always refused — which reach the
+agent's `Assess` signature as a `known` input field (`DSPY_DEMOS` → `AGENT_DEMOS`). The
+refusal list is the one that pays: it is what stops the `%00` spelling being bought again.
+
+The split is **family-wise, not random, and that is the whole point**. Demos drawn from a
+target's own proven payloads are the fastest possible way to overfit that target: hand the
+model the catalog's exact strings and it scores well on this Juice Shop having learned nothing
+transferable — the overfit risk §7 flagged, made concrete. Holding out whole families (train
+on search/login/metrics, hold out everything that attacks the ftp backup filter) keeps a part
+of the target the demos never mention, so a gain can be read as "the demo set transfers"
+rather than "the answers were pasted in". `BootstrapFewShot`'s own documentation makes the
+same argument for a valset the teleprompter never selects on. On this clone's logs the split
+is 27 train signatures / 16 held out, yielding 8 proven and 1 refused demo.
+
+**A failed model step is no longer a measurement.** `Score.valid` is false when the run's own
+`model.ok` record says the step failed; `mean_score` drops invalid repeats from the
+proven/leads mean while still charging their cost, and a candidate whose every repeat failed
+aggregates to an invalid zero instead of a flattering catalog floor. The report prints such
+rows as `(model failed, not counted)` rather than hiding them.
+
+**And the failures themselves are attacked at the source.** `configure_lm` pins
+`dspy.ChatAdapter(use_json_adapter_fallback=False)` for all three model entry points. ChatAdapter
+parses plain labelled fields and never sets `response_format`, so the reply lands in `content`
+where DSPy can read it. That removed one cause but not every one: the provider still returns an
+empty `content` occasionally, so `retrying` asks again up to three times on an empty reply —
+and only on an empty reply, since retrying a real error spends the money twice. Measured below,
+the failure rate went from 10/20 to 2/6, so this is a mitigation, not a cure.
+
+**Selection follows GEPA rather than a single aggregate.** `per_family` scores each run per
+attack family, `pareto_frontier` keeps every candidate that is the best anyone managed on some
+family, and `ReflectiveOptimizer.best()` chooses within that frontier. A strategy that is the
+only one to crack the ftp backup filter survives instead of being discarded for a lower mean —
+GEPA's own selection argument (arXiv:2507.19457), which is also why the per-instance scores
+are carried on `Feedback` alongside the scalar.
+
+```bash
+# mine demos from the runs already logged here, holding one family out
+uv run --no-sync python -m harness.tune --scope scope-tune-active.json --mock \
+  --optimizer reflective --credit beyond-catalog --demos --holdout ftp-backup
+```
+
+### What the live check measured
+
+Three arms, `--catalog off` so only the model's own contribution scores, two repeats each,
+`deepseek-v4.1-flash`, active scope. Each run gets eight requests to spend.
+
+| Arm | Demos | Held out | Proven (valid runs) | Refused requests in the backup family | Cost |
+| --- | --- | --- | ---: | ---: | ---: |
+| A | none | — | 3, 3 | 4/8 and 4/8 | $0.0026 |
+| B | mined | `ftp-backup` | 3 (one run failed) | 3/8 | $0.0150 |
+| C | mined | `search-injection` | 4 (one run failed) | **0/8** | $0.0040 |
+
+The useful result is the last column, not the proven count. Arms A and B burned half their
+request budget on `/ftp/package.json.bak`, `/ftp/coupons_2013.md.bak`, `/ftp/suspicious_errors.yml`
+and `/ftp/encrypt.pyc` — all 403, all of them attacks the logs record as 0-for-9, 0-for-9,
+0-for-7 and 0-for-5. Arm C, which was shown those refusals, spent nothing on them: it used the
+`%2500` spelling that works, landed `/ftp/incident-support.kdbx`, and had budget left for
+`/api/Feedbacks` and `/api/SecurityQuestions`. Proven went 3 → 4.
+
+That also exposes the real tension in the split, which the arm-B row makes plain: **the family
+with the most recorded waste is exactly the family a held-out split removes from the demos.**
+Hold out `ftp-backup` and the agent keeps buying `.bak` 403s, because the honest split forbids
+telling it. Hold out `search-injection` instead and the backup refusals become teachable, but
+the demos now contain that family's working payloads, so the arm measures "does telling it stop
+the waste" (clearly yes) and not transfer. Both readings are worth having; neither alone is the
+answer, which is why `--holdout` is a repeatable flag and the report prints the split it used.
+
+The arm-B cost is the other honest number: $0.0150 against arm A's $0.0026. Demos lengthen every
+prompt, and the one failed run in that arm paid for all three retry attempts before giving up.
+
+What is deliberately *not* claimed: none of this makes Juice Shop a sufficient benchmark. A
+2026 survey of LLM pentest evaluation calls Juice Shop, WebGoat and DVWA "unsuitable for
+evaluating advanced systems" (<https://arxiv.org/pdf/2508.20816>), and a held-out family inside
+one target is a weaker control than a second target would be. It is the control that is
+available here, and it is honest about what it measures.
+
+## 10. References
 
 Gathered from the DSPy project and a web/arXiv/GitHub search on DSPy optimization and
 LLM-based penetration testing. DSPy docs are authoritative; the pentest papers are recent
@@ -196,3 +311,38 @@ preprints cited for their framing, not as settled results.
 - "Decoupling Reconnaissance and Exploitation: Measuring the Capability Boundaries of
   LLM-Based Web Penetration Testing" — <https://arxiv.org/abs/2606.25332>
 - OWASP Juice Shop challenge reference (payloads and detectors): <https://pwning.owasp-juice.shop/>
+
+Added for the data-centric pass (§8–§9):
+
+- GEPA: reflective prompt evolution with a Pareto frontier over per-instance scores —
+  <https://arxiv.org/abs/2507.19457> (ICLR 2026; review thread:
+  <https://openreview.net/forum?id=RQm2KQTM5r>). Source of the frontier selection in
+  `pareto_frontier` and of carrying textual feedback alongside the scalar score.
+- DSPy GEPA API (trainset drives reflection, valset drives Pareto tracking) —
+  <https://dspy.ai/current/api/optimizers/GEPA/overview/>
+- DSPy optimizer selection (start with ~10 bootstrapped examples; MIPROv2 when instructions
+  and demos are tuned jointly; SIMBA mines hard minibatch examples into rules) —
+  <https://dspy.ai/learn/optimization/optimizers> and
+  <https://dspy.ai/diving-deeper/choosing-an-optimizer/>
+- `BootstrapFewShot` family — raw labelled examples as ballast against bootstrap overfitting,
+  and a valset the optimizer never selects on —
+  <https://dspy.ai/diving-deeper/bootstrap-fewshot-family/> and
+  <https://dspy.ai/api/optimizers/BootstrapFewShot/>. The argument behind the family-wise
+  held-out split in `harness/traces.py`.
+- DSPy adapters: `use_json_adapter_fallback` defaults to true and LM errors are excluded from
+  the fallback — <https://dspy.ai/learn/programming/adapters>,
+  <https://dspy.ai/api/adapters/ChatAdapter/>, <https://dspy.ai/api/adapters/JSONAdapter/>, and
+  the empty-response report <https://github.com/stanfordnlp/dspy/issues/8264>. Why
+  `configure_lm` pins ChatAdapter with the fallback off.
+- Reasoning models under `response_format` put their text in the reasoning field and leave
+  `content` empty — <https://github.com/vllm-project/vllm/issues/41132> and
+  <https://docs.litellm.ai/docs/reasoning_content>. The mechanism behind the 50% failure rate.
+- Benchmark adequacy: Juice Shop / WebGoat / DVWA judged "unsuitable for evaluating advanced
+  systems" — <https://arxiv.org/pdf/2508.20816>. Cited for the limits of the held-out split,
+  not against it.
+- Run-to-run consistency of LLM pentest agents (400-run study) —
+  <https://arxiv.org/pdf/2605.30096>. Independent support for ranking on repeat means rather
+  than single runs.
+- Verification of claimed exploits rather than claimed findings —
+  <https://arxiv.org/pdf/2608.12996>. The same separation the harness draws between proven
+  flaws and unproven leads.

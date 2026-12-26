@@ -35,7 +35,9 @@ import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
+from harness import traces
 from harness.__main__ import RUNS_DIR, key_spent, model_settings, say
 from harness.bench import newest_run, parse_run
 from harness.frameworks.dspy_agent import SAVED as DSPY_FINDINGS
@@ -50,6 +52,10 @@ from harness.optimize import (
     dspy_proposer,
     optimize,
 )
+
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 
 # The hill climb starts from a plain instruction and tries one strategy hint per step, then
@@ -75,9 +81,12 @@ class Trial:
     leads: int
     cost_usd: float
     skipped: bool = False
+    # The model step failed, so this row measured the fallback and not the instruction. It is
+    # reported (the money was spent) but kept out of the candidate's mean.
+    degraded: bool = False
 
 
-def score_from(proven: int, info: dict[str, object]) -> Score:
+def score_from(proven: int, info: dict[str, object], *, valid: bool = True) -> Score:
     """Build the shared score from a run's proven count and its parsed result.
 
     Cost is the gateway's own per-response figure (immediate and exact for this run), falling
@@ -92,19 +101,68 @@ def score_from(proven: int, info: dict[str, object]) -> Score:
     return Score(
         proven=proven,
         leads=int(leads) if isinstance(leads, (int, float)) else 0,
-        cost_usd=float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool)
+        cost_usd=float(cost)
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool)
         else 0.0,
+        valid=valid,
     )
+
+
+def model_worked(run_dir: Path | None) -> bool:
+    """Whether the run's model step actually produced an answer.
+
+    A failed model step is not a measurement of the instruction: the agent falls back to the
+    deterministic catalog (or, with the catalog off, to recon alone) and still reports a proven
+    count, so the trial reads as healthy. Scoring those runs poisons a candidate's mean with
+    rows that had no model in them — on the last benchmark that was 10 of 20 runs, and 2 of the
+    6 tuning trials, every one of them an empty-response parse failure.
+    """
+    data = _agent_findings(run_dir)
+    model = data.get("model")
+    if not isinstance(model, dict):
+        return True  # nothing recorded (an older run): take it at face value
+    if not model.get("attempted"):
+        return True  # mock run: no model was meant to answer
+    return bool(model.get("ok"))
+
+
+def _agent_findings(run_dir: Path | None) -> dict[str, object]:
+    if run_dir is None:
+        return {}
+    try:
+        data = json.loads((run_dir / DSPY_FINDINGS).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def per_family(data: dict[str, object]) -> tuple[tuple[str, float], ...]:
+    """How many attacks landed in each attack family, from the run's own records.
+
+    These are the per-instance scores the reflective optimizer puts on a Pareto frontier, so a
+    strategy that is the only one to crack a family is kept rather than averaged away.
+    """
+    attacks = data.get("attacks")
+    if not isinstance(attacks, list):
+        return ()
+    landed: dict[str, float] = {}
+    for item in attacks:
+        if not isinstance(item, dict):
+            continue
+        method = str(item.get("method") or "GET").upper()
+        path = str(item.get("path") or "")
+        if not path.startswith("/"):
+            continue
+        name = traces.family(method, path)
+        landed.setdefault(name, 0.0)
+        if traces.landed_status(item.get("status")):
+            landed[name] += 1.0
+    return tuple(sorted(landed.items()))
 
 
 def read_feedback(run_dir: Path | None, score: Score) -> Feedback:
     """The run's landed/missed keys and reflected proposal, for a feedback-driven optimizer."""
-    data: dict[str, object] = {}
-    if run_dir is not None:
-        try:
-            data = json.loads((run_dir / DSPY_FINDINGS).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            data = {}
+    data = _agent_findings(run_dir)
     raw_landed = data.get("landed")
     raw_missed = data.get("missed")
     proposed = data.get("proposed_instruction")
@@ -115,6 +173,7 @@ def read_feedback(run_dir: Path | None, score: Score) -> Feedback:
         landed=tuple(str(x) for x in landed),
         missed=tuple(str(x) for x in missed),
         proposed=proposed if isinstance(proposed, str) else "",
+        per_instance=per_family(data),
     )
 
 
@@ -129,6 +188,7 @@ def run_dspy(
     catalog: bool = True,
     reason: str = "predict",
     reflect: bool = False,
+    demos: str = "",
 ) -> int:
     """Run the dspy adapter once through the guarded runner with this instruction and knobs."""
     env = dict(os.environ)
@@ -137,6 +197,7 @@ def run_dspy(
     env["DSPY_CATALOG"] = "1" if catalog else "0"
     env["DSPY_REASON"] = reason
     env["DSPY_REFLECT"] = "1" if reflect else "0"
+    env["DSPY_DEMOS"] = demos
     if mock:
         env["DSPY_MOCK"] = "1"
     command = [
@@ -181,6 +242,8 @@ class Tuner:
     floor_keys: frozenset[str] = frozenset()
     reason: str = "predict"
     reflect: bool = False
+    # Attack demos mined from earlier runs' logs, as JSON; empty for an unseeded run.
+    demos: str = ""
     optimizer: Optimizer | None = None
     # Running total of this run's real model spend, summed from each trial's gateway figure.
     # Immediate and exact, so the budget guard never overshoots waiting on the account meter.
@@ -211,6 +274,7 @@ class Tuner:
             catalog=self.catalog,
             reason=self.reason,
             reflect=self.reflect,
+            demos=self.demos,
         )
         run_dir = newest_run("dspy", started)
         info = parse_run(run_dir) if run_dir else {}
@@ -220,15 +284,23 @@ class Tuner:
             say(f"    warning: could not read solved ({exc}); scoring 0")
             self.trials.append(Trial(config.label, 0, 0, 0.0, skipped=True))
             return Score(proven=0)
-        score = score_from(self._credited(gained), info)
+        worked = model_worked(run_dir)
+        score = score_from(self._credited(gained), info, valid=worked)
         self.spent_gateway += score.cost_usd
         self.trials.append(
-            Trial(config.label, int(score.proven), int(score.leads), score.cost_usd)
+            Trial(
+                config.label,
+                int(score.proven),
+                int(score.leads),
+                score.cost_usd,
+                degraded=not worked,
+            )
         )
         self._observe(config, run_dir, score)
+        note = "" if worked else "  [model step failed: not counted as a measurement]"
         say(
             f"<<< {config.label}: proven={int(score.proven)} leads={int(score.leads)} "
-            f"cost=${score.cost_usd:.4f}"
+            f"cost=${score.cost_usd:.4f}{note}"
         )
         return score
 
@@ -269,7 +341,7 @@ def _by_candidate(trials: list[Trial]) -> list[tuple[str, int, float]]:
     order: list[str] = []
     runs: dict[str, list[int]] = {}
     for t in trials:
-        if t.skipped:
+        if t.skipped or t.degraded:  # a degraded row measured the fallback, not the instruction
             continue
         if t.label not in runs:
             runs[t.label] = []
@@ -293,10 +365,14 @@ def render_report(
         "|--:|---|--:|--:|--:|",
     ]
     for i, t in enumerate(trials, 1):
-        label = f"{t.label} (skipped)" if t.skipped else t.label
+        label = t.label
+        if t.skipped:
+            label = f"{t.label} (skipped)"
+        elif t.degraded:
+            label = f"{t.label} (model failed, not counted)"
         lines.append(f"| {i} | {label} | {t.proven} | {t.leads} | {t.cost_usd:.4f} |")
     candidates = _by_candidate(trials)
-    if len(candidates) < len([t for t in trials if not t.skipped]):
+    if len(candidates) < len([t for t in trials if not (t.skipped or t.degraded)]):
         lines += ["", "By variant (mean proven over repeats):", ""]
         lines += [f"- {label}: {mean:.1f} over {n} run(s)" for label, n, mean in candidates]
     lines += ["", f"**Total measured model cost: ${spent:.4f}.**"]
@@ -336,8 +412,22 @@ def measure_floor(lab: JuiceShop, scope: str, target: str, model: str) -> frozen
 
 
 def _base_mean(trials: list[Trial]) -> float:
-    base = [t.proven for t in trials if t.label == "base" and not t.skipped]
+    base = [t.proven for t in trials if t.label == "base" and not (t.skipped or t.degraded)]
     return sum(base) / len(base) if base else 0.0
+
+
+def mine_demos(holdout_families: Sequence[str]) -> tuple[str, str]:
+    """Mine attack demos from the runs already logged here, holding whole families out.
+
+    Returns the JSON the agent consumes and a human summary for the report. Demos come from the
+    train side only, so a held-out family is a part of the target the model is handed no answers
+    for — the difference between a demo set that transfers and one that pastes in the catalog.
+    """
+    signatures = traces.aggregate(traces.load_traces(RUNS_DIR))
+    if not signatures:
+        return "", "no logged attack traces to mine"
+    dataset = traces.build_dataset(signatures, holdout_families)
+    return json.dumps(traces.demos(dataset)), traces.render(dataset)
 
 
 def tune(args: argparse.Namespace) -> tuple[int, str]:
@@ -354,7 +444,8 @@ def tune(args: argparse.Namespace) -> tuple[int, str]:
         say(f"would run {steps} candidate(s) x {args.repeats} repeat(s) against {args.target}")
         say(
             f"  optimizer={args.optimizer} catalog={'on' if catalog else 'off'} "
-            f"credit={args.credit} reason={args.reason} reflect={'on' if reflect else 'off'}"
+            f"credit={args.credit} reason={args.reason} reflect={'on' if reflect else 'off'} "
+            f"demos={'on' if args.demos else 'off'}"
         )
         return 0, ""
 
@@ -362,6 +453,11 @@ def tune(args: argparse.Namespace) -> tuple[int, str]:
     baseline = key_spent(key) if live else None
     if live and baseline is None:
         say("warning: could not read the key's spend; relying on the per-run gateway cap only")
+
+    demos, demo_note = ("", "")
+    if args.demos:
+        demos, demo_note = mine_demos(args.holdout)
+        say(f"mined demos from logged runs:\n{demo_note}")
 
     lab = JuiceShop()
     floor: frozenset[str] = frozenset()
@@ -385,6 +481,7 @@ def tune(args: argparse.Namespace) -> tuple[int, str]:
         floor_keys=floor,
         reason=args.reason,
         reflect=reflect,
+        demos=demos,
         optimizer=optimizer,
     )
     best = optimize(optimizer, tuner.run_once, steps, repeats=args.repeats)
@@ -432,6 +529,18 @@ def main(argv: list[str] | None = None) -> int:
         "--reflect",
         action="store_true",
         help="force in-container reflection (auto-on for the reflective optimizer, live)",
+    )
+    parser.add_argument(
+        "--demos",
+        action="store_true",
+        help="seed the agent with attack demos mined from the runs already logged here",
+    )
+    parser.add_argument(
+        "--holdout",
+        action="append",
+        default=[],
+        metavar="FAMILY",
+        help="attack family to hold out of the demos (repeatable), e.g. ftp-backup",
     )
     parser.add_argument("--mock", action="store_true", help="no model call, no spend")
     parser.add_argument("--dry-run", action="store_true", help="print the plan and exit")

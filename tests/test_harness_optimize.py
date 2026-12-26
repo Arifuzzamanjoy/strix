@@ -18,6 +18,7 @@ from harness.optimize import (
     mean_score,
     offline_proposer,
     optimize,
+    pareto_frontier,
 )
 
 
@@ -107,7 +108,8 @@ def test_mean_score_means_proven_and_sums_cost() -> None:
     mean = mean_score([Score(proven=10, cost_usd=0.01), Score(proven=12, cost_usd=0.02)])
     assert mean.proven == 11.0
     assert mean.cost_usd == pytest.approx(0.03)
-    assert mean_score([]) == Score(proven=0.0)
+    # No repeats at all is no measurement, so it aggregates to an invalid zero.
+    assert mean_score([]) == Score(proven=0.0, valid=False)
 
 
 def test_optimize_ranks_on_the_repeat_mean_not_one_noisy_run() -> None:
@@ -185,3 +187,79 @@ def test_reflective_optimizer_exploits_best_after_the_variant_budget() -> None:
     assert opt.propose([]).label == "hint"
     best = opt.best()
     assert best is not None and best[1].proven == 5
+
+
+def test_mean_score_drops_repeats_whose_model_step_failed_but_keeps_their_cost() -> None:
+    # The failed repeat still reported the catalog floor (4) and still cost money.
+    mean = mean_score(
+        [
+            Score(proven=6, leads=10, cost_usd=0.01),
+            Score(proven=4, leads=8, cost_usd=0.002, valid=False),
+            Score(proven=8, leads=12, cost_usd=0.01),
+        ]
+    )
+    assert mean.proven == 7.0  # (6 + 8) / 2, not (6 + 4 + 8) / 3
+    assert mean.leads == 11.0
+    assert mean.cost_usd == pytest.approx(0.022)  # every dollar counted
+    assert mean.valid is True
+
+
+def test_mean_score_of_all_failed_repeats_is_not_a_measurement() -> None:
+    mean = mean_score(
+        [
+            Score(proven=4, cost_usd=0.002, valid=False),
+            Score(proven=4, cost_usd=0.003, valid=False),
+        ]
+    )
+    assert mean.valid is False
+    assert mean.proven == 0.0  # not the flattering catalog floor
+    assert mean.cost_usd == pytest.approx(0.005)
+
+
+def test_pareto_frontier_keeps_a_candidate_that_alone_cracks_one_family() -> None:
+    frontier = pareto_frontier(
+        {
+            "base": {"search-injection": 3.0, "ftp-backup": 0.0},
+            "wide": {"search-injection": 4.0, "ftp-backup": 0.0},
+            "narrow": {"search-injection": 1.0, "ftp-backup": 2.0},  # worse mean, unique win
+        }
+    )
+    assert frontier == {"wide", "narrow"}
+    assert "base" not in frontier
+
+
+def test_pareto_frontier_ignores_families_nobody_solved() -> None:
+    # A family every candidate scored 0 on says nothing, so it must not admit everyone.
+    assert pareto_frontier({"a": {"dead": 0.0}, "b": {"dead": 0.0}}) == set()
+    assert pareto_frontier({}) == set()
+
+
+def test_reflective_optimizer_best_prefers_the_frontier_over_the_higher_average() -> None:
+    opt = ReflectiveOptimizer("base", max_variants=2)
+    base = RunConfig("base", "base")
+    narrow = RunConfig("base+ftp", "narrow")
+    opt.observe(base, Feedback(Score(proven=4), per_instance=(("search", 4.0), ("ftp", 0.0))))
+    opt.update(base, Score(proven=4))
+    opt.observe(narrow, Feedback(Score(proven=3), per_instance=(("search", 1.0), ("ftp", 2.0))))
+    opt.update(narrow, Score(proven=3))
+    assert opt.frontier() == {"base", "narrow"}
+    # Both are on the frontier, so the higher score wins among them.
+    best = opt.best()
+    assert best is not None and best[0].label == "base"
+
+    # A third candidate with the best average but no unique family is off the frontier.
+    flat = RunConfig("base+all", "flat")
+    opt.observe(flat, Feedback(Score(proven=5), per_instance=(("search", 3.0), ("ftp", 1.0))))
+    opt.update(flat, Score(proven=5))
+    assert "flat" not in opt.frontier()
+    best = opt.best()
+    assert best is not None and best[0].label == "base"  # still the frontier's best
+
+
+def test_reflective_optimizer_best_falls_back_to_plain_best_without_per_instance_data() -> None:
+    opt = ReflectiveOptimizer("base")
+    opt.update(RunConfig("base", "base"), Score(proven=2))
+    opt.update(RunConfig("base+hint", "hint"), Score(proven=5))
+    assert opt.frontier() == set()
+    best = opt.best()
+    assert best is not None and best[0].label == "hint"

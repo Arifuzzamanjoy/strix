@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     # Produces the next instruction to try, given the base, the feedback so far, and the labels
     # already tried (so it does not repeat one). The reflective optimizer's pluggable seam.
@@ -47,6 +47,11 @@ class Score:
     proven: float
     leads: float = 0.0
     cost_usd: float = 0.0
+    # False when the run was not a measurement of the configuration — the model step failed and
+    # the agent fell back to its deterministic catalog (or to recon alone). Such a run still
+    # reports a proven count, so without this flag it is averaged into a candidate's mean as
+    # though the instruction had been tested, when nothing was.
+    valid: bool = True
 
     def value(self, cost_penalty: float = 0.0) -> float:
         """The objective: proven flaws, less an optional penalty per dollar spent."""
@@ -66,22 +71,33 @@ class Feedback:
     landed: tuple[str, ...] = ()
     missed: tuple[str, ...] = ()
     proposed: str = ""
+    # Per-instance scores, as (instance, score) pairs — here one entry per attack family. GEPA
+    # selects on a Pareto frontier over these rather than on the single best aggregate, so a
+    # candidate that is the only one to crack some family is kept instead of being discarded
+    # for a lower average (arXiv:2507.19457).
+    per_instance: tuple[tuple[str, float], ...] = ()
 
 
 def mean_score(scores: Sequence[Score]) -> Score:
     """Aggregate a candidate's repeats: mean proven and leads, total cost actually spent.
 
     Repeats exist so a single noisy run does not pick the winner; the optimizer ranks on the
-    mean. Cost is summed, not averaged, because the penalty should weigh everything a candidate
-    spent across its repeats, not a per-run figure.
+    mean. Cost is summed over every repeat, including invalid ones, because that money was
+    spent. Runs whose model step failed are dropped from the proven/leads mean: they measured
+    the fallback, not the instruction. A candidate whose every repeat failed has no measurement
+    at all, so it aggregates to an invalid zero rather than to a flattering catalog floor.
     """
     if not scores:
-        return Score(proven=0.0)
-    n = len(scores)
+        return Score(proven=0.0, valid=False)
+    spent = sum(s.cost_usd for s in scores)
+    measured = [s for s in scores if s.valid]
+    if not measured:
+        return Score(proven=0.0, cost_usd=spent, valid=False)
+    n = len(measured)
     return Score(
-        proven=sum(s.proven for s in scores) / n,
-        leads=sum(s.leads for s in scores) / n,
-        cost_usd=sum(s.cost_usd for s in scores),
+        proven=sum(s.proven for s in measured) / n,
+        leads=sum(s.leads for s in measured) / n,
+        cost_usd=spent,
     )
 
 
@@ -158,9 +174,7 @@ _HINTS: tuple[tuple[tuple[str, ...], str], ...] = (
 )
 
 
-def offline_proposer(
-    base: str, feedback: Sequence[Feedback], used: Sequence[str]
-) -> RunConfig:
+def offline_proposer(base: str, feedback: Sequence[Feedback], used: Sequence[str]) -> RunConfig:
     """Compose the next instruction from what the target rejected, with no model call.
 
     Counts the missed request keys across the feedback so far, finds the category missed most
@@ -171,8 +185,7 @@ def offline_proposer(
     tried = set(used)
     missed = [key.lower() for fb in feedback for key in fb.missed]
     scored = [
-        (sum(any(word in key for word in words) for key in missed), hint)
-        for words, hint in _HINTS
+        (sum(any(word in key for word in words) for key in missed), hint) for words, hint in _HINTS
     ]
     ranked = sorted(scored, key=lambda pair: pair[0], reverse=True)
     for _count, hint in ranked:
@@ -181,9 +194,7 @@ def offline_proposer(
     return RunConfig(instruction=base, label="base")
 
 
-def dspy_proposer(
-    base: str, feedback: Sequence[Feedback], used: Sequence[str]
-) -> RunConfig:
+def dspy_proposer(base: str, feedback: Sequence[Feedback], used: Sequence[str]) -> RunConfig:
     """Prefer the model's own reflected instruction, falling back to the offline proposer.
 
     The agent's reflection stage (DSPy, run through the gateway) writes a next-strategy proposal
@@ -197,6 +208,26 @@ def dspy_proposer(
         if label not in set(used):
             return RunConfig(instruction=best.proposed.strip(), label=label)
     return offline_proposer(base, feedback, used)
+
+
+def pareto_frontier(scores: Mapping[str, Mapping[str, float]]) -> set[str]:
+    """The candidate labels that score best on at least one instance.
+
+    GEPA's selection step (arXiv:2507.19457): instead of only ever mutating the single
+    highest-aggregate candidate — which walks straight into a local optimum — keep every
+    candidate that is the best anyone managed on some instance, and mutate from that frontier.
+    Here an "instance" is an attack family, so a strategy that is the only one to crack the ftp
+    backup filter survives even if its average is dragged down elsewhere.
+    """
+    instances: set[str] = {name for per in scores.values() for name in per}
+    frontier: set[str] = set()
+    for instance in instances:
+        entrants = {label: per[instance] for label, per in scores.items() if instance in per}
+        if not entrants:
+            continue
+        best = max(entrants.values())
+        frontier |= {label for label, value in entrants.items() if value >= best > 0}
+    return frontier
 
 
 class ReflectiveOptimizer:
@@ -224,6 +255,7 @@ class ReflectiveOptimizer:
         self._proposer = proposer or offline_proposer
         self._tried: list[tuple[RunConfig, Score]] = []
         self._feedback: list[Feedback] = []
+        self._per_instance: dict[str, dict[str, float]] = {}
 
     def propose(self, history: Sequence[Score]) -> RunConfig:  # noqa: ARG002 (state is internal)
         step = len(self._tried)
@@ -239,15 +271,31 @@ class ReflectiveOptimizer:
     def update(self, config: RunConfig, score: Score) -> None:
         self._tried.append((config, score))
 
-    def observe(self, config: RunConfig, feedback: Feedback) -> None:  # noqa: ARG002
+    def observe(self, config: RunConfig, feedback: Feedback) -> None:
         """Record a run's richer feedback, so the proposer can learn from what it missed."""
         self._feedback.append(feedback)
+        if feedback.per_instance:
+            per = self._per_instance.setdefault(config.label, {})
+            for instance, value in feedback.per_instance:
+                per[instance] = max(per.get(instance, 0.0), value)
+
+    def frontier(self) -> set[str]:
+        """Candidate labels on the Pareto frontier of the per-instance scores seen so far."""
+        return pareto_frontier(self._per_instance)
 
     def best(self) -> tuple[RunConfig, Score] | None:
-        """The best (config, score) recorded so far, or ``None`` before any run."""
+        """The best (config, score) recorded so far, or ``None`` before any run.
+
+        When per-instance scores are available the choice is restricted to the Pareto frontier
+        first, so a candidate that uniquely solves some family is preferred over one with a
+        slightly better average that solves nothing new. With no per-instance data this is the
+        plain best-by-objective.
+        """
         if not self._tried:
             return None
-        return max(self._tried, key=lambda pair: pair[1].value(self._cost_penalty))
+        frontier = self.frontier()
+        pool = [pair for pair in self._tried if pair[0].label in frontier] or self._tried
+        return max(pool, key=lambda pair: pair[1].value(self._cost_penalty))
 
 
 def _optimizer_best(optimizer: Optimizer) -> tuple[RunConfig, Score] | None:

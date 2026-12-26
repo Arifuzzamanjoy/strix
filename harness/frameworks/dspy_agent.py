@@ -62,6 +62,8 @@ class DspyAgent(Framework):
         self._catalog = os.environ.get("DSPY_CATALOG", "1") != "0"
         self._reason = os.environ.get("DSPY_REASON", "predict")
         self._reflect = os.environ.get("DSPY_REFLECT") == "1"
+        # Attack demos mined from earlier runs' own logs (harness/traces.py), as JSON.
+        self._demos = os.environ.get("DSPY_DEMOS", "")
         self._container: Any = None
         self._run_dir: Path | None = None
 
@@ -90,6 +92,7 @@ class DspyAgent(Framework):
             "AGENT_CATALOG": "1" if self._catalog else "0",
             "AGENT_REASON": self._reason,
             "AGENT_REFLECT": "1" if self._reflect else "0",
+            "AGENT_DEMOS": self._demos,
         }
         if self._mock:
             env["AGENT_MOCK"] = "1"

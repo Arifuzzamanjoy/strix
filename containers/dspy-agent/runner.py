@@ -23,9 +23,13 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import requests
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 # Read-only recon a pentest agent would try first: homepage, metadata, and a few commonly
@@ -137,6 +141,12 @@ REASONING_MAX_TOKENS = 16000
 REACT_MAX_REQUESTS = 12
 REACT_MAX_ITERS = 8
 
+# How many times to ask again when the provider answers with an empty body (see ``retrying``).
+# Three is two retries: enough to clear a transient empty reply, few enough that a model that
+# is genuinely refusing cannot run up the bill.
+MODEL_ATTEMPTS = 3
+EMPTY_RESPONSE = "empty or null response"
+
 
 def is_reasoning_model(model: str) -> bool:
     """Whether DSPy will treat this model as an OpenAI reasoning model (by its final segment)."""
@@ -155,6 +165,80 @@ def lm_params(model: str) -> dict[str, object]:
     if is_reasoning_model(model):
         return {"model_type": "chat", "temperature": 1.0, "max_tokens": REASONING_MAX_TOKENS}
     return {"model_type": "chat", "temperature": 0.0, "max_tokens": DEFAULT_MAX_TOKENS}
+
+
+def configure_lm(model: str, api_base: str) -> None:
+    """Point DSPy at the gateway's LLM route and pin a plain-text adapter.
+
+    Two things matter here. First, DSPy caches completions on disk by default (~/.dspy_cache)
+    and its cache key deliberately ignores api_base/api_key, so a second run of the same cell
+    would be served the first run's completion: no model call, no spend, an identical answer,
+    and repeats meant to measure variance would average one sample. Each cell has to be a real
+    call to be a measurement, so both caches are off.
+
+    Second, the adapter is pinned to ChatAdapter with no JSON fallback. DSPy's JSON path sets
+    ``response_format``, and a thinking model answering under that puts its text in the
+    reasoning field and leaves ``content`` empty, which surfaces as "AdapterParseError: The LM
+    returned an empty or null response" and drops the whole model stage. That is not
+    hypothetical here: it hit 10 of 20 runs in the last benchmark and 2 of 6 tuning trials, all
+    scored as healthy because the deterministic catalog still carried the proven count.
+    ChatAdapter parses plain labelled fields and never sets response_format, so the reply lands
+    in ``content`` where DSPy can read it.
+    """
+    import dspy  # noqa: PLC0415  (present only in the agent image)
+
+    dspy.configure_cache(enable_disk_cache=False, enable_memory_cache=False)
+    lm = dspy.LM(f"openai/{model}", api_base=api_base, api_key="set-by-gateway", **lm_params(model))
+    dspy.configure(lm=lm, adapter=dspy.ChatAdapter(use_json_adapter_fallback=False))
+
+
+def retrying[T](call: Callable[[], T], attempts: int = MODEL_ATTEMPTS) -> T:
+    """Run a model call again when the provider answers with nothing at all.
+
+    Pinning ChatAdapter removed the ``response_format`` cause of empty replies, but not every
+    one: a reasoning model behind the gateway still returns an empty ``content`` now and then,
+    with its text left in the reasoning field, and DSPy reports that as "The LM returned an
+    empty or null response". It is transient — the same prompt answers on the next call — and
+    losing it costs the whole model stage, which is both the measurement and most of the run's
+    value. So an empty reply is retried a bounded number of times; every other failure is
+    raised immediately, because retrying a real error just spends money twice.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            return call()
+        except Exception as exc:
+            if attempt >= attempts or EMPTY_RESPONSE not in str(exc):
+                raise
+            sys.stderr.write(
+                f"dspy-agent: empty model response; retrying ({attempt}/{attempts - 1})\n"
+            )
+    raise AssertionError("unreachable: the loop returns or raises")  # pragma: no cover
+
+
+def demo_text(raw: str) -> str:
+    """Render the mined attack demos the host passes in ``AGENT_DEMOS``.
+
+    The host mines these from previous runs' own logs (``harness/traces.py``): payloads this
+    class of target has always acted on, and payloads it has always refused. The refusals are
+    the ones that pay — the agent has repeatedly spent its request budget on an encoding the
+    logs already show never lands.
+    """
+    try:
+        data = json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    proven = [d for d in data.get("proven", []) if isinstance(d, dict)]
+    rejected = [d for d in data.get("rejected", []) if isinstance(d, dict)]
+    lines: list[str] = []
+    if proven:
+        lines.append("Known to land on this target class (reuse these spellings):")
+        lines += [f"  {d.get('method', 'GET')} {d.get('path', '')}" for d in proven]
+    if rejected:
+        lines.append("Known to be refused (do not spend requests on these):")
+        lines += [f"  {d.get('method', 'GET')} {d.get('path', '')}" for d in rejected]
+    return "\n".join(lines)
 
 
 def observe(base: str, paths: tuple[str, ...], budget: int) -> list[dict[str, object]]:
@@ -289,34 +373,25 @@ def assess(
     observations: list[dict[str, object]],
     attempted: str,
     instruction: str = "",
+    known: str = "",
 ) -> tuple[str, str]:
     import dspy  # noqa: PLC0415  (present only in the agent image)
 
-    # DSPy caches completions on disk by default (~/.dspy_cache, 30 GB), and its cache key
-    # deliberately ignores api_base, api_key and base_url. For a benchmark both are wrong: a
-    # second run of the same cell would be served the first run's completion, so it would make
-    # no model call, report no spend, and return an identical answer — repeats meant to measure
-    # variance would average a single sample, and two different gateways or models reached
-    # through one alias would share entries. Each cell has to be a real call to be a measurement.
-    dspy.configure_cache(enable_disk_cache=False, enable_memory_cache=False)
-
-    lm = dspy.LM(
-        f"openai/{model}",
-        api_base=api_base,
-        api_key="set-by-gateway",  # the gateway swaps in the real key
-        **lm_params(model),
-    )
-    dspy.configure(lm=lm)
+    configure_lm(model, api_base)
 
     class Assess(dspy.Signature):
         """Review authorized HTTP recon. Name further weaknesses, and propose concrete extra
         requests that would demonstrate a flaw not already covered by the attempted ones.
-        Follow the strategy instruction when choosing what to propose."""
+        Follow the strategy instruction when choosing what to propose, and use the evidence of
+        what has landed or been refused before instead of rediscovering it."""
 
         instruction: str = dspy.InputField(desc="strategy to follow when proposing attacks")
         rules: str = dspy.InputField()
         observations: str = dspy.InputField()
         attempted: str = dspy.InputField(desc="attacks already tried, so do not repeat them")
+        known: str = dspy.InputField(
+            desc="payloads mined from earlier runs that landed, and ones that were refused"
+        )
         findings: str = dspy.OutputField(desc="a JSON list of {title, severity, evidence}")
         attacks: str = dspy.OutputField(
             desc="a JSON list of {method, path, body} requests to try (method GET or POST, "
@@ -328,6 +403,7 @@ def assess(
         rules=rules,
         observations=json.dumps(observations)[:6000],
         attempted=attempted,
+        known=known,
     )
     return str(result.findings), str(result.attacks)
 
@@ -361,9 +437,7 @@ def missed(results: list[dict[str, object]]) -> list[str]:
     return [str(r.get("key", "attack")) for r in results if not _request_landed(r.get("status"))]
 
 
-def http_tools(
-    base: str, mode: str, budget: int, sink: list[dict[str, object]]
-) -> tuple[Any, Any]:
+def http_tools(base: str, mode: str, budget: int, sink: list[dict[str, object]]) -> tuple[Any, Any]:
     """Build the two HTTP tools a ReAct loop drives, sharing one request budget.
 
     Each call is a real request through the gateway, so the same scope rules apply as to the
@@ -435,9 +509,7 @@ def react(
     """
     import dspy  # noqa: PLC0415  (present only in the agent image)
 
-    dspy.configure_cache(enable_disk_cache=False, enable_memory_cache=False)
-    lm = dspy.LM(f"openai/{model}", api_base=api_base, api_key="set-by-gateway", **lm_params(model))
-    dspy.configure(lm=lm)
+    configure_lm(model, api_base)
 
     sink: list[dict[str, object]] = []
     get_tool, post_tool = http_tools(base, mode, budget, sink)
@@ -462,9 +534,7 @@ def react(
     return findings, sink
 
 
-def reflect(
-    model: str, api_base: str, instruction: str, results: list[dict[str, object]]
-) -> str:
+def reflect(model: str, api_base: str, instruction: str, results: list[dict[str, object]]) -> str:
     """Ask the model for a better strategy given what this run landed and missed (GEPA-style).
 
     This is the reflective mutation a DSPy ``GEPA`` run makes: read the textual feedback (which
@@ -474,9 +544,7 @@ def reflect(
     """
     import dspy  # noqa: PLC0415  (present only in the agent image)
 
-    dspy.configure_cache(enable_disk_cache=False, enable_memory_cache=False)
-    lm = dspy.LM(f"openai/{model}", api_base=api_base, api_key="set-by-gateway", **lm_params(model))
-    dspy.configure(lm=lm)
+    configure_lm(model, api_base)
 
     class Reflect(dspy.Signature):
         """Given the strategy just used on an authorized target and what it proved versus what
@@ -525,16 +593,32 @@ def model_stage(
     proposed_instruction = ""
     try:
         if reason == "react":
-            extra_findings, extra_results = react(
-                model_name, api_base, rules, base, mode, observations, instruction,
-                min(remaining, REACT_MAX_REQUESTS),
+            extra_findings, extra_results = retrying(
+                lambda: react(
+                    model_name,
+                    api_base,
+                    rules,
+                    base,
+                    mode,
+                    observations,
+                    instruction,
+                    min(remaining, REACT_MAX_REQUESTS),
+                )
             )
             findings += extra_findings
             results += extra_results
         else:
             attempted = json.dumps([{"method": m, "path": p} for _k, m, p, _b in attacks])
-            weaknesses, extra = assess(
-                model_name, api_base, rules, observations, attempted, instruction
+            weaknesses, extra = retrying(
+                lambda: assess(
+                    model_name,
+                    api_base,
+                    rules,
+                    observations,
+                    attempted,
+                    instruction,
+                    demo_text(os.environ.get("AGENT_DEMOS", "")),
+                )
             )
             findings += parse_findings(weaknesses)
             proposed = parse_attacks(extra, mode, limit=min(remaining, 8))
@@ -547,7 +631,9 @@ def model_stage(
         # next trial from what this run landed and missed. The host optimizer reads it back; off
         # by default so an ordinary run makes no extra call.
         if os.environ.get("AGENT_REFLECT") == "1":
-            proposed_instruction = reflect(model_name, api_base, instruction, results)
+            proposed_instruction = retrying(
+                lambda: reflect(model_name, api_base, instruction, results)
+            )
     except Exception as exc:
         model["error"] = f"{type(exc).__name__}: {exc}"
         sys.stderr.write(f"dspy-agent: model step failed ({model['error']})\n")

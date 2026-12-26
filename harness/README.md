@@ -269,6 +269,22 @@ fresh target, and scores it by the proven-flaws count, so the optimizer tunes to
 target actually confirms. A `GEPA`/`MIPROv2` optimizer can replace the hill climb without
 touching the scoring or the runner. See [`../DSPY_ATTACKER.md`](../DSPY_ATTACKER.md) §6.
 
+`harness/traces.py` makes the loop data-centric: every run already logs what it attacked and
+what the target did with it, so across runs that is a labelled dataset. It mines those logs
+into `(method, path)` signatures with a landed rate, groups them into flaw families, and
+splits the families into train and held out. The train side becomes the demos the agent is
+seeded with (`--demos`), the held-out families are the part of the target it is handed no
+answers for (`--holdout ftp-backup`, repeatable) — without that split, demos drawn from a
+target's own proven payloads are simply the fastest way to overfit it. Per-family scores also
+feed `pareto_frontier`, so a strategy that uniquely cracks one family is not averaged away.
+Runs whose model step failed are marked invalid and kept out of a candidate's mean, since they
+measured the fallback catalog rather than the instruction.
+
+```bash
+uv run --no-sync python -m harness.tune --mock --optimizer reflective \
+  --credit beyond-catalog --demos --holdout ftp-backup     # no spend
+```
+
 ## Try it on a local app
 
 Point a made-up host at something on your own machine:

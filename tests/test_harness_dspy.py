@@ -4,17 +4,15 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
+import pytest
 from docker import errors
 
 from harness.frameworks import dspy_agent
-
-
-if TYPE_CHECKING:
-    import pytest
 
 
 def test_manifest_is_permissive_peer_using_the_llm_route() -> None:
@@ -372,3 +370,90 @@ def test_exploit_catalog_is_funded_before_recon() -> None:
         recon_budget = max(0, min(len(runner.RECON_PATHS), cap - catalog_budget))
         assert catalog_budget == len(catalog)
         assert catalog_budget + recon_budget <= cap
+
+
+def test_runner_demo_text_renders_mined_demos_and_survives_junk() -> None:
+    runner = _load_runner()
+    text = runner.demo_text(
+        json.dumps(
+            {
+                "proven": [{"method": "GET", "path": "/ftp/a.bak%2500.md", "landed": 25}],
+                "rejected": [{"method": "GET", "path": "/ftp/a.bak%00.md", "attempts": 7}],
+                "holdout_families": ["search-injection"],
+            }
+        )
+    )
+    assert "Known to land" in text and "/ftp/a.bak%2500.md" in text
+    assert "do not spend requests on these" in text and "/ftp/a.bak%00.md" in text
+    # An unseeded run, or a malformed payload, must not break the prompt.
+    assert runner.demo_text("") == ""
+    assert runner.demo_text("not json") == ""
+    assert runner.demo_text("[]") == ""
+    assert runner.demo_text('{"proven": ["not-a-dict"]}') == ""
+
+
+def test_runner_configure_lm_disables_caches_and_pins_a_plain_text_adapter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = _load_runner()
+    cache: dict[str, Any] = {}
+    configured: dict[str, Any] = {}
+
+    class _Adapter:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+    fake = SimpleNamespace(
+        configure_cache=lambda **kw: cache.update(kw),
+        LM=lambda name, **kw: SimpleNamespace(name=name, **kw),
+        configure=lambda **kw: configured.update(kw),
+        ChatAdapter=_Adapter,
+    )
+    monkeypatch.setitem(sys.modules, "dspy", fake)
+    runner.configure_lm("deepseek/deepseek-v4.1-flash", "http://gw:8080/llm")
+
+    # A cached completion is not a measurement: repeats would average one sample.
+    assert cache == {"enable_disk_cache": False, "enable_memory_cache": False}
+    # ChatAdapter with no JSON fallback: the JSON path sets response_format, which is what
+    # emptied the content field and killed the model step in half the benchmark runs.
+    adapter = configured["adapter"]
+    assert isinstance(adapter, _Adapter)
+    assert adapter.kwargs == {"use_json_adapter_fallback": False}
+    assert configured["lm"].api_base == "http://gw:8080/llm"
+
+
+def test_runner_retries_an_empty_model_response_but_not_a_real_error() -> None:
+    runner = _load_runner()
+    calls: list[int] = []
+
+    def flaky() -> str:
+        calls.append(1)
+        if len(calls) < 3:
+            raise RuntimeError("AdapterParseError: The LM returned an empty or null response.")
+        return "answered"
+
+    # Transient empty replies are retried: losing them costs the whole model stage.
+    assert runner.retrying(flaky) == "answered"
+    assert len(calls) == 3
+
+    def refused() -> str:
+        calls.append(1)
+        raise RuntimeError("rate limited")
+
+    # Anything else is raised at once — retrying a real error just spends the money twice.
+    with pytest.raises(RuntimeError, match="rate limited"):
+        runner.retrying(refused)
+    assert len(calls) == 4
+
+
+def test_runner_gives_up_after_the_retry_budget() -> None:
+    runner = _load_runner()
+    calls: list[int] = []
+
+    def always_empty() -> str:
+        calls.append(1)
+        raise RuntimeError("The LM returned an empty or null response.")
+
+    with pytest.raises(RuntimeError, match="empty or null"):
+        runner.retrying(always_empty, attempts=2)
+    assert len(calls) == 2  # bounded, so a refusing model cannot run up the bill
