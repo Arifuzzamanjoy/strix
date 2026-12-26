@@ -13,9 +13,13 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends chromium ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
-RUN pip install --no-cache-dir "dspy>=2.5.0" "requests>=2.32.0"
+# Playwright drives the Debian Chromium above through its browser automation API. Only the
+# Python package is installed, never `playwright install` — that would pull a second, bundled
+# Chromium; the driver launches the system one by executable_path instead.
+RUN pip install --no-cache-dir "dspy>=2.5.0" "requests>=2.32.0" "playwright>=1.40.0"
 
 COPY dspy-agent/runner.py /agent/runner.py
+COPY dspy-agent/browse.py /agent/browse.py
 
 # Non-root, so the harness can drop to it. The container's root filesystem is read-only and the
 # only writable paths are the findings volume and this user's home (Chromium insists on a

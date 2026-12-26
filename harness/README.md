@@ -253,19 +253,27 @@ rather than failing the run. The adapter refuses to start with a clear message i
 is missing. See [`../DSPY_ATTACKER.md`](../DSPY_ATTACKER.md) for the design and the proven
 counts (10 under a non-invasive scope, 17 under an active one).
 
-**Headless browser.** The image carries Chromium, and recon renders one page with it. A
-single-page app's real attack surface is the DOM after its scripts run: on this target the
-rendered home page gave 82 KB of DOM and eight client-side routes (`#/login`, `#/contact`,
-`./redirect?to=…`) that a plain `GET /` does not contain. The browser inherits the fence rather
-than being trusted to respect it — the agent's network is internal and the target's host name
-resolves to the gateway, so a browser request meets the same scope rules as any other. Verified:
-the page's own request to `/api/Challenges/?name=Score Board` was refused with *path excluded*,
-and its `cdnjs.cloudflare.com` fetch never reached the gateway at all, because that host does
-not resolve inside the fence.
+**Headless browser.** The image carries Chromium driven through Playwright. A single-page app's
+real attack surface is the DOM after its scripts run: on this target the rendered home page gave
+82 KB of DOM and eight client-side routes (`#/login`, `#/contact`, `./redirect?to=…`) that a
+plain `GET /` does not contain. Recon renders one page with it, and in `--reason react` the
+agent also gets the browser as two tools of its own — `browse(path)` and
+`interact(path, selector, text)` — next to `http_get`/`http_post`, so it can reach client-side
+flaws itself. A cross-site scripting payload only proves itself when a script *runs*, and the
+signal is a JavaScript dialog: every visit installs a handler, so a reflected payload (a lead)
+and an executed one (`alert` fired — proof) are different results, and the executed one is
+scored as an attack like any other. The driver, `containers/dspy-agent/browse.py`, runs as a
+subprocess because Playwright's sync API will not start inside the model's event loop.
 
-Two costs are worth knowing. A render is **8 gateway requests** (42 before images and fonts
-were switched off), charged against the agent's own request budget so its arithmetic is not a
-fiction, and a render is skipped when the budget cannot pay for it. And the image is 1.26 GB
+The browser inherits the fence rather than being trusted to respect it — the agent's network is
+internal and the target's host name resolves to the gateway, so a browser request meets the same
+scope rules as any other. Verified: the page's own request to `/api/Challenges/?name=Score Board`
+was refused with *path excluded*, and its `cdnjs.cloudflare.com` fetch never reached the gateway
+at all, because that host does not resolve inside the fence.
+
+Two costs are worth knowing. A browser call is **8 gateway requests** (42 before images and
+fonts were switched off), charged against the agent's own request budget so its arithmetic is
+not a fiction, and a call is refused when the budget cannot pay for it. And the image is 1.5 GB
 rather than 244 MB. An older image without the browser still runs, and the result says which
 of the two produced it.
 

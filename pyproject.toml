@@ -240,6 +240,9 @@ ignore = [
 "scripts/tui_sidecar_hook.py" = ["INP001"]
 # The DSPy agent runs as a standalone script inside its container, not as a package.
 "containers/dspy-agent/runner.py" = ["INP001", "BLE001"]
+# Its browser driver is a standalone script too, and prints its one JSON line to stdout,
+# which is how the agent reads it back.
+"containers/dspy-agent/browse.py" = ["INP001", "BLE001", "T201"]
 # Stdlib HTTP handler overrides (do_GET/do_POST).
 "strix/interface/auth_cli.py" = ["N802"]
 "tests/test_codex_streaming.py" = ["N802"]

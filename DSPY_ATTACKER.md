@@ -172,10 +172,13 @@ needs to demonstrate lift is headroom above the floor.
 
 ## 7. What is left to decide / build
 
-- **Promote the model from "extend" to "select".** Today the catalog always runs and the
-  model adds to it. An alternative is `dspy.ReAct` with each catalog entry as a tool, letting
-  the model drive the sequence and react to responses. That is a bigger change and worth doing
-  only once the optimizer loop can measure whether it actually raises proven.
+- **Promote the model from "extend" to "select".** In `--reason predict` the catalog always
+  runs and the model adds to it. `--reason react` already lets `dspy.ReAct` drive the sequence
+  itself through `http_get`/`http_post` and — inside the hardened container — the browser tools
+  `browse`/`interact`, so it can reach client-side flaws (reflected/stored XSS, proved by a
+  JavaScript dialog) the request-only path cannot. What is still open is exposing each *catalog
+  entry* as a tool so the model selects from the proven exploits rather than re-deriving them;
+  worth doing only once the optimizer loop can measure whether it raises proven.
 - **Model choice for the benchmark.** `gpt-4o-mini` is enough to exercise the path cheaply.
   The exploit-selection upside wants a stronger chat model; which one is a cost/looseness call
   for whoever runs the grid.

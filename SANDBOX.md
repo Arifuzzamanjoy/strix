@@ -93,7 +93,7 @@ Checked, not assumed. Docker 29.1.3, cgroup v2, `SecurityOptions`
 | Resource caps (mem/CPU/pid) | supported | already there, now in one place |
 | Default seccomp + AppArmor | `profile=builtin` and `apparmor` both active | kept; never `unconfined` |
 | Egress allowlist proxy | the gateway | already there, now covers the browser too |
-| Headless browser in the sandbox | Chromium in the image | **done** |
+| Headless browser in the sandbox | Chromium + Playwright in the image | **done**, driven in the ReAct loop |
 | Per-tool scoping | one request budget, browser charged at its real rate | **done** |
 | gVisor (`runsc`) | **not installed** | needs a host change (see below) |
 | Kata / Firecracker microVM | **not installed**; nested virtualisation unverified | needs a host change |
@@ -136,30 +136,47 @@ Cairn gets the capability and privilege controls but keeps a writable root: it i
 image running its own server, and claiming a read-only root whose writable paths we cannot
 enumerate would be worse than saying so.
 
-## 6. The browser, and what it costs
+## 6. The browser, in the attack loop
 
-Chromium renders one recon page. On this target that is 82 KB of DOM and eight client-side
-routes (`#/login`, `#/contact`, `./redirect?to=…`) that `GET /` does not contain — the gap a
-browser exists to close.
+Two things use the browser. Before the model runs, Chromium renders one recon page: on this
+target that is 82 KB of DOM and eight client-side routes (`#/login`, `#/contact`,
+`./redirect?to=…`) that `GET /` does not contain — the gap a browser exists to close. Then the
+ReAct agent gets the browser as two tools of its own, `browse(path)` and
+`interact(path, selector, text)`, alongside `http_get`/`http_post`. They are how it reaches the
+challenges `requests` cannot: a client-side flaw only proves itself when a script *runs*, and
+the signal for that is a JavaScript dialog. Every visit installs a dialog handler, so a
+reflected payload (a lead) and an executed one (`alert` fired — proof) are different results,
+and the executed one is recorded as an XSS attack and scored like any other.
+
+The driver is `containers/dspy-agent/browse.py`, run as a subprocess rather than in process:
+Playwright's sync API refuses to start inside the event loop the model path may already be in,
+and a browser that hangs or crashes then costs one tool call, not the run.
 
 It inherits the fence instead of being trusted with it. Verified in a real run: the page's own
 request to `/api/Challenges/?name=Score Board` was refused by the gateway with *path excluded*,
 and its `cdnjs.cloudflare.com` fetch never reached the gateway at all, because that host does
 not resolve on an internal network. There is no "browser path" around the allowlist to get
-wrong, because the browser has no route the gateway does not grant.
+wrong, because the browser has no route the gateway does not grant. An `alert` firing under the
+full confinement (caps dropped, read-only root, non-root user) was confirmed end-to-end before
+this shipped.
 
-Three measured costs, all of which changed the implementation:
+Four things the implementation had to get right:
 
 1. **Requests.** A full render cost ~42 gateway requests. Images, fonts and autoplay are off,
-   which brought it to 8. A render is charged 8 against the agent's own request budget and is
-   skipped when the budget cannot pay — without that the browser silently spends budget the
+   which brought it to 8. A browser call is charged 8 against the agent's own request budget and
+   is refused when the budget cannot pay — without that the browser silently spends budget the
    agent's arithmetic cannot see.
 2. **Time.** `--virtual-time-budget` hangs: virtual time only advances while the renderer is
-   idle, and this target polls, so the browser was still running after 250 seconds. With
-   `--timeout` the same render takes 6 seconds direct, under a minute through the fence's
-   2 requests/second.
-3. **Size.** The image went from 244 MB to 1.26 GB. Chromium comes from Debian rather than
-   Playwright's own download, so there is one browser build and apt's security updates apply.
+   idle, and this target polls, so the browser was still running after 250 seconds. The driver
+   uses an explicit page-load timeout and a bounded settle instead; the same render takes 6
+   seconds direct, under a minute through the fence's 2 requests/second.
+3. **A writable temp dir.** The root filesystem is read-only and the only writable mount is the
+   agent's home. Playwright's Node driver writes its artifacts to `/tmp`, which is read-only, so
+   the driver points `TMPDIR` at a directory under `$HOME` — one tmpfs covers both the browser
+   profile and the driver's scratch, and "only `$HOME` is writable" stays true.
+4. **Size.** The image went from 244 MB to 1.5 GB. Chromium comes from Debian rather than
+   Playwright's own download, so there is one browser build and apt's security updates apply;
+   only Playwright's Python package is installed, never its bundled browser.
 
 ## 7. Alignment with the standing requirements
 
@@ -174,8 +191,8 @@ Three measured costs, all of which changed the implementation:
   and the agent's own budget.
 - **OpenRouter models, license gate.** Untouched.
 
-**Assumptions, where the requirements are silent.** Nothing on record says whether a 1.26 GB
-image is acceptable; it is a ~5× jump for one capability, and the browser is easy to remove if
+**Assumptions, where the requirements are silent.** Nothing on record says whether a 1.5 GB
+image is acceptable; it is a ~6× jump for one capability, and the browser is easy to remove if
 the answer is no. Nothing says whether the daemon may be reconfigured for gVisor or
 `userns-remap`, so neither was done. And the read-only root is applied only to the image this
 repo builds and can test, not to external ones.

@@ -33,7 +33,7 @@ juice-shop:
 
 dspy-image:
 	docker build -t strix-dspy-agent \
-	  --build-arg RUNNER_SHA256=$$(sha256sum containers/dspy-agent/runner.py | cut -d" " -f1) \
+	  --build-arg RUNNER_SHA256=$$(cat containers/dspy-agent/runner.py containers/dspy-agent/browse.py | sha256sum | cut -d" " -f1) \
 	  -f containers/dspy-agent.Dockerfile containers/
 
 bench-dry:

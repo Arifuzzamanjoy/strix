@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from datetime import date, time
@@ -318,7 +319,9 @@ def test_runner_http_get_tool_caps_budget_and_records(monkeypatch: pytest.Monkey
         runner.requests, "get", lambda *_a, **_k: SimpleNamespace(status_code=200, text="ok")
     )
     sink: list[dict[str, Any]] = []
-    get_tool, _post = runner.http_tools("http://t", "non-invasive", budget=2, sink=sink)
+    get_tool, _post, _browse, _interact = runner.http_tools(
+        "http://t", "non-invasive", budget=2, sink=sink
+    )
     assert get_tool("no-slash").startswith("path")  # rejected, no request, no budget spent
     assert "status 200" in get_tool("/a")
     assert "status 200" in get_tool("/b")
@@ -335,10 +338,10 @@ def test_runner_http_post_tool_gated_on_active_mode(monkeypatch: pytest.MonkeyPa
         lambda url, json, timeout: posts.append(url) or SimpleNamespace(status_code=201),  # noqa: ARG005
     )
     sink: list[dict[str, Any]] = []
-    _get, post_passive = runner.http_tools("http://t", "non-invasive", budget=3, sink=sink)
+    _get, post_passive, _b, _i = runner.http_tools("http://t", "non-invasive", budget=3, sink=sink)
     assert "not allowed" in post_passive("/api/Users", {"a": "b"}).lower()
     assert posts == [] and sink == []  # refused before leaving the tool, no budget spent
-    _get2, post_active = runner.http_tools("http://t", "active", budget=3, sink=sink)
+    _get2, post_active, _b2, _i2 = runner.http_tools("http://t", "active", budget=3, sink=sink)
     assert "status 201" in post_active("/api/Users", {"a": "b"})
     assert posts == ["http://t/api/Users"]
 
@@ -468,31 +471,34 @@ def test_runner_gives_up_after_the_retry_budget() -> None:
     assert len(calls) == 2  # bounded, so a refusing model cannot run up the bill
 
 
-def test_runner_render_reads_the_dom_and_the_routes_scripts_built() -> None:
+def test_runner_render_invokes_the_driver_and_maps_its_json() -> None:
     runner = _load_runner()
-    dom = '<html><body><a href="#/login"></a><form action="/rest/user/login"></form></body></html>'
     seen: dict[str, Any] = {}
 
     def fake_run(command: list[str], **kwargs: Any) -> Any:  # noqa: ARG001
         seen["command"] = command
-        return SimpleNamespace(returncode=0, stdout=dom, stderr="")
+        # browse.py reports one JSON line; render parses it and maps targets -> forms.
+        result = {
+            "ok": True,
+            "chars": 88,
+            "snippet": "<html>",
+            "targets": ["#/login", "/rest/user/login"],
+            "dialogs": [],
+        }
+        return SimpleNamespace(returncode=0, stdout=json.dumps(result) + "\n", stderr="")
 
     with mock.patch.object(runner.subprocess, "run", fake_run):
         page = runner.render("http://juice.test:3001", "/")
 
     assert page["rendered"] is True
-    assert page["chars"] == len(dom)
+    assert page["chars"] == 88
     # The client-side route and the form action are exactly what a plain GET would not show.
     assert page["forms"] == ["#/login", "/rest/user/login"]
-    # The container drops every capability, so Chromium's own sandbox cannot start: the
-    # container is the boundary instead, and that has to be explicit.
-    assert "--no-sandbox" in seen["command"]
-    # Virtual time never drains on a page that polls, so the browser must be told to stop.
-    assert any(arg.startswith("--timeout=") for arg in seen["command"])
-    assert not any("virtual-time-budget" in arg for arg in seen["command"])
-    # Scripts run; images and fonts are requests against the scope's cap for bytes nobody reads.
-    assert "--blink-settings=imagesEnabled=false" in seen["command"]
-    assert seen["command"][-1] == "http://juice.test:3001/"
+    # render drives browse.py as a subprocess; the target URL travels inside the JSON command,
+    # so a browser that hangs or crashes costs one tool call rather than the run.
+    assert seen["command"][0] == sys.executable
+    assert seen["command"][1] == runner.BROWSE_DRIVER
+    assert json.loads(seen["command"][2])["url"] == "http://juice.test:3001/"
 
 
 def test_runner_render_reports_a_dead_browser_instead_of_an_empty_page() -> None:
@@ -528,6 +534,155 @@ def test_runner_render_survives_a_browser_that_hangs() -> None:
     with mock.patch.object(runner.subprocess, "run", hangs):
         page = runner.render("http://juice.test:3001", "/")
     assert page == {"path": "/", "rendered": False, "error": "TimeoutExpired"}
+
+
+def test_runner_browser_outcome_separates_proof_from_leads() -> None:
+    runner = _load_runner()
+    # A fired dialog is the one browser result that proves a script ran: it is recorded as an
+    # XSS attack (scored like any other) and the report leads with it.
+    entry, report = runner.browser_outcome(
+        {"rendered": True, "chars": 10, "snippet": "x", "forms": ["#/f"], "dialogs": ["xss"]},
+        "/#/search?q=p",
+    )
+    assert entry["key"] == "react XSS /#/search?q=p"
+    assert entry["dialog"] == ["xss"]
+    assert report.index("JAVASCRIPT DIALOG FIRED") < report.index("targets")
+    # A rendered page with no dialog is only a lead: a plain BROWSE, no dialog recorded.
+    entry2, report2 = runner.browser_outcome(
+        {"rendered": True, "chars": 10, "snippet": "x", "forms": ["#/f"]}, "/"
+    )
+    assert entry2["key"] == "react BROWSE /"
+    assert "dialog" not in entry2
+    assert "JAVASCRIPT DIALOG" not in report2
+    # An unrendered page is an error, not a finding.
+    entry3, report3 = runner.browser_outcome({"rendered": False, "error": "TimeoutExpired"}, "/x")
+    assert entry3["status"] is None
+    assert entry3["error"] == "TimeoutExpired"
+    assert "browser failed" in report3
+
+
+def test_runner_browse_tool_charges_the_render_cost_and_proves_xss(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = _load_runner()
+    monkeypatch.setattr(runner, "browser_available", lambda: True)
+    captured: dict[str, Any] = {}
+
+    def fake_render(base: str, path: str, *, actions: Any = None, timeout: int = 0) -> Any:  # noqa: ARG001
+        captured["path"] = path
+        captured["actions"] = actions
+        return {"rendered": True, "chars": 42, "snippet": "<html>", "forms": [], "dialogs": ["xss"]}
+
+    monkeypatch.setattr(runner, "render", fake_render)
+    sink: list[dict[str, Any]] = []
+    _g, _p, browse, interact = runner.http_tools("http://t", "active", budget=20, sink=sink)
+
+    report = browse("/#/search?q=<script>alert(1)</script>")
+    assert "JAVASCRIPT DIALOG FIRED" in report
+    assert sink[-1]["key"].startswith("react XSS")
+
+    # interact fills then clicks the same selector, so a client-side form is actually submitted.
+    interact("/#/login", "#email", "a@b.c")
+    assert captured["actions"] == [
+        {"selector": "#email", "value": "a@b.c"},
+        {"selector": "#email"},
+    ]
+    # browse + interact each cost BROWSER_REQUEST_COST from the one shared budget, so a third
+    # render has nothing left: the loop cannot spend past the cap through the browser either.
+    assert "exhausted" in browse("/#/x").lower()
+
+
+def test_runner_browse_tool_needs_a_browser_and_enough_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = _load_runner()
+    sink: list[dict[str, Any]] = []
+    # An image without the browser says so and never calls render.
+    monkeypatch.setattr(runner, "browser_available", lambda: False)
+    _g, _p, browse, _i = runner.http_tools("http://t", "active", budget=20, sink=sink)
+    assert "no browser" in browse("/").lower()
+    assert sink == []
+    # Browser present but budget below the render cost: refused before spending, nothing recorded.
+    monkeypatch.setattr(runner, "browser_available", lambda: True)
+    called: list[int] = []
+    monkeypatch.setattr(runner, "render", lambda *a, **k: called.append(1) or {})  # noqa: ARG005
+    _g2, _p2, browse2, _i2 = runner.http_tools(
+        "http://t", "active", budget=runner.BROWSER_REQUEST_COST - 1, sink=sink
+    )
+    assert "exhausted" in browse2("/").lower()
+    assert called == []
+    assert sink == []
+    # A path must still start with '/'.
+    assert browse2("no-slash").startswith("path")
+
+
+def _load_browse() -> Any:
+    path = Path(__file__).resolve().parents[1] / "containers" / "dspy-agent" / "browse.py"
+    spec = importlib.util.spec_from_file_location("dspy_browse", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_browse_summarise_bounds_dom_and_pulls_targets() -> None:
+    browse = _load_browse()
+    dom = '<form action="/api/login"></form><a href="#/search?q=1">x</a>' + "y" * 5000
+    out = browse.summarise(dom)
+    assert out["chars"] == len(dom)
+    assert len(out["snippet"]) == browse.DOM_SNIPPET  # a page cannot swallow the model context
+    assert "/api/login" in out["targets"]
+    assert "#/search?q=1" in out["targets"]
+
+
+def test_browse_act_reports_fill_click_and_failure() -> None:
+    browse = _load_browse()
+
+    class Page:
+        def fill(self, selector: str, value: str, timeout: int) -> None:
+            pass
+
+        def click(self, selector: str, timeout: int) -> None:  # noqa: ARG002
+            if selector == "#boom":
+                raise RuntimeError("nope")
+
+    page = Page()
+    assert browse._act(page, {"selector": "#e", "value": "a"}, 5) == "filled #e"
+    assert browse._act(page, {"selector": "#b"}, 5) == "clicked #b"
+    assert browse._act(page, {}, 5) == "skipped: no selector"
+    # A broken selector is reported, not raised: one bad action must not kill the visit.
+    assert browse._act(page, {"selector": "#boom"}, 5).startswith("failed #boom: RuntimeError")
+
+
+def test_browse_main_rejects_bad_argv_and_json() -> None:
+    browse = _load_browse()
+    assert browse.main(["browse.py"]) == 2  # wrong argument count
+    assert browse.main(["browse.py", "{not json"]) == 2  # unparseable command
+
+
+def test_browse_tmpdir_lands_on_the_one_writable_mount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    browse = _load_browse()
+    # The root is read-only and only $HOME is writable, so the driver's temp dir must live there.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("TMPDIR", "/var/tmp")  # noqa: S108  record a value so monkeypatch restores it
+    out = browse._writable_tmpdir()
+    assert out == str(tmp_path / ".tmp")
+    assert (tmp_path / ".tmp").is_dir()
+    assert os.environ["TMPDIR"] == str(tmp_path / ".tmp")
+
+
+def test_browse_launch_args_make_the_container_the_boundary() -> None:
+    browse = _load_browse()
+    # The container drops every capability, so Chromium's own sandbox cannot start: the
+    # container is the boundary instead, and that has to be explicit.
+    assert "--no-sandbox" in browse.LAUNCH_ARGS
+    # Scripts still run, but images, fonts and media are requests against the scope's cap for
+    # bytes nobody reads.
+    assert "--blink-settings=imagesEnabled=false" in browse.LAUNCH_ARGS
+    # It launches the one system Chromium, not a second browser Playwright would download.
+    assert browse.CHROMIUM == "/usr/bin/chromium"
 
 
 def test_browser_note_says_which_capability_produced_the_result() -> None:

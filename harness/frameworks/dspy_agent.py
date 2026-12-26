@@ -180,13 +180,19 @@ def _stale_image(image: Any) -> list[str]:
     build records the source hash as a label, so the two can be compared without starting a
     container. An image built without the label (a plain `docker build`) cannot be checked, and
     is allowed rather than blocking a run on a missing label.
+
+    The hash covers both agent sources — ``runner.py`` and the browser driver ``browse.py`` —
+    so a change to either (and the browser is half the agent now) is caught, matching the
+    ``cat runner.py browse.py | sha256sum`` the build records.
     """
     recorded = (getattr(image, "labels", None) or {}).get("runner_sha256") or ""
     if not recorded:
         return []
-    source = Path(__file__).resolve().parents[2] / "containers" / "dspy-agent" / "runner.py"
+    agent_dir = Path(__file__).resolve().parents[2] / "containers" / "dspy-agent"
     try:
-        actual = hashlib.sha256(source.read_bytes()).hexdigest()
+        actual = hashlib.sha256(
+            (agent_dir / "runner.py").read_bytes() + (agent_dir / "browse.py").read_bytes()
+        ).hexdigest()
     except OSError:
         return []
     if actual == recorded:

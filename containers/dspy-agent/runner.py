@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -147,7 +146,7 @@ REACT_MAX_ITERS = 8
 # so it is budgeted the same way; the snippet cap keeps a rendered DOM from swallowing the whole
 # model context.
 CHROMIUM = "/usr/bin/chromium"
-BROWSER_PROFILE = "/home/agent/.chromium"
+BROWSE_DRIVER = "/agent/browse.py"
 # A page load is many requests and the gateway rate-limits to the scope's requests_per_second
 # (2 by default), so a render that takes 6 seconds against the target directly takes most of a
 # minute through the fence. Measured on this target: a full render cost ~42 gateway requests
@@ -161,7 +160,6 @@ BROWSER_SNIPPET = 2000
 # to keep the real figure near this one. Measured through the fence on this target: 8 gateway
 # requests for one render, which is what this is set to.
 BROWSER_REQUEST_COST = 8
-FORM_ACTION = re.compile(r"""(?:action|data-url|href)=["']([^"'<>\s]{2,120})["']""", re.I)
 
 # How many times to ask again when the provider answers with an empty body (see ``retrying``).
 # Three is two retries: enough to clear a transient empty reply, few enough that a model that
@@ -263,75 +261,107 @@ def demo_text(raw: str) -> str:
     return "\n".join(lines)
 
 
-def render(base: str, path: str, *, timeout: int = BROWSER_TIMEOUT) -> dict[str, object]:
-    """Load one page in headless Chromium and return the DOM after scripts have run.
+def render(
+    base: str,
+    path: str,
+    *,
+    actions: list[dict[str, object]] | None = None,
+    timeout: int = BROWSER_TIMEOUT,
+) -> dict[str, object]:
+    """Visit one page in the headless browser and report what happened.
 
     ``requests`` sees the HTML the server sent; a single-page app's real attack surface is what
-    the scripts then build — forms, routes and fetch calls that never appear in the response
-    body. This is the capability the leading pentest agents ship a browser for.
+    the scripts then build, and a client-side flaw only proves itself when a script *runs*. The
+    driver (``browse.py``) therefore reports any JavaScript dialog that fired, which is the
+    difference between a payload being reflected (a lead) and a payload executing (proof).
 
     The browser inherits the fence rather than being trusted to respect it. The agent's network
     is internal, the target's host name resolves to the gateway, and the gateway applies the
     same scope rules to a browser request as to a ``requests`` one, so there is no "browser
-    path" around the allowlist to get wrong. ``--no-sandbox`` is needed because the container
-    drops every capability, which is the trade the sandboxed-agent projects make too: the
-    container, not Chromium's own sandbox, is the boundary.
+    path" around the allowlist to get wrong.
+
+    Run as a subprocess: Playwright's sync API refuses to start inside a running event loop,
+    which the model path may already be in, and a browser that hangs then costs one tool call
+    rather than the run.
     """
-    url = base.rstrip("/") + path
-    command = [
-        CHROMIUM,
-        "--headless",
-        "--no-sandbox",  # no CAP_SYS_ADMIN: the container is the boundary, by design
-        "--disable-gpu",
-        "--disable-dev-shm-usage",
-        "--hide-scrollbars",
-        "--no-first-run",
-        # Scripts must run — that is the whole point of a browser here — but images, fonts and
-        # media are bytes the agent will never read, and each one is a gateway request against
-        # the scope's rate limit and cap.
-        "--blink-settings=imagesEnabled=false",
-        "--disable-remote-fonts",
-        "--autoplay-policy=user-gesture-required",
-        f"--user-data-dir={BROWSER_PROFILE}",
-        # --timeout, not --virtual-time-budget: virtual time only advances while the
-        # renderer is idle, and a page that polls or holds a socket open never lets it
-        # drain, so the browser hangs until something kills it (measured: still running
-        # after 250s on this target, against 6s with --timeout).
-        f"--timeout={timeout * 1000}",
-        "--dump-dom",
-        url,
-    ]
+    command = {"url": base.rstrip("/") + path, "timeout": timeout, "actions": actions or []}
     try:
-        done = subprocess.run(  # noqa: S603 (fixed argv, no shell; only the path varies)
-            command, capture_output=True, text=True, timeout=timeout + 10, check=False
+        done = subprocess.run(  # noqa: S603 (fixed argv, no shell; the command travels as JSON)
+            [sys.executable, BROWSE_DRIVER, json.dumps(command)],
+            capture_output=True,
+            text=True,
+            timeout=timeout * 2 + 20,
+            check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return {"path": path, "rendered": False, "error": type(exc).__name__}
-    dom = done.stdout
-    if done.returncode != 0 or not dom.strip():
+    try:
+        result = json.loads(done.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
         # A browser that dies still "returns a page", and an empty DOM reads as a page with
         # nothing on it rather than as a broken tool. Saying which it was is the difference
-        # between a result and a wrong result, so the exit code and the browser's own last
-        # words are recorded instead of an empty success.
+        # between a result and a wrong result.
         return {
             "path": path,
             "rendered": False,
             "exit": done.returncode,
-            "error": (done.stderr or "no output").strip().splitlines()[-1][:200],
+            "error": (done.stderr or "no output").strip().splitlines()[-1][:200]
+            if (done.stderr or "").strip()
+            else "no output",
         }
-    return {
+    if not result.get("ok"):
+        return {"path": path, "rendered": False, "error": str(result.get("error"))[:200]}
+    page: dict[str, object] = {
         "path": path,
         "rendered": True,
-        "chars": len(dom),
-        "snippet": dom[:BROWSER_SNIPPET],
-        # Forms and fetch targets a plain GET would not have shown.
-        "forms": sorted(set(FORM_ACTION.findall(dom)))[:10],
+        "chars": result.get("chars", 0),
+        "snippet": result.get("snippet", ""),
+        "forms": result.get("targets", []),
     }
+    # Surfaced at the top level because a dialog is the one result here that proves a flaw
+    # rather than suggesting one.
+    if result.get("dialogs"):
+        page["dialogs"] = result["dialogs"]
+    for key in ("acted", "console", "title"):
+        if result.get(key):
+            page[key] = result[key]
+    return page
 
 
 def browser_available() -> bool:
     """Whether this image has the browser. Older images do not, and that is not a failure."""
-    return Path(CHROMIUM).exists()
+    return Path(CHROMIUM).exists() and Path(BROWSE_DRIVER).exists()
+
+
+def browser_outcome(page: dict[str, object], path: str) -> tuple[dict[str, object], str]:
+    """Turn a ``render`` result into a sink entry and a model-readable report.
+
+    A JavaScript dialog is the one browser result that proves a flaw rather than hinting at one,
+    so a page that fired one is recorded as an XSS attack (not a plain BROWSE) and the report
+    leads with it. Everything else is a lead: a rendered DOM and the forms and routes in it.
+    """
+    entry: dict[str, object] = {
+        "key": f"react BROWSE {path}",
+        "method": "BROWSE",
+        "path": path,
+        "status": 200 if page.get("rendered") else None,
+    }
+    if not page.get("rendered"):
+        entry["error"] = page.get("error")
+        return entry, f"browser failed: {page.get('error')}"
+    dialogs = page.get("dialogs") or []
+    if dialogs:
+        entry["dialog"] = dialogs
+        entry["key"] = f"react XSS {path}"
+    parts = [f"rendered {page.get('chars')} chars"]
+    if dialogs:
+        parts.append(f"JAVASCRIPT DIALOG FIRED (script executed): {dialogs}")
+    if page.get("acted"):
+        parts.append(f"actions: {page['acted']}")
+    if page.get("targets") or page.get("forms"):
+        parts.append(f"targets: {page.get('forms') or page.get('targets')}")
+    parts.append(f"dom: {str(page.get('snippet'))[:800]}")
+    return entry, " | ".join(parts)
 
 
 def observe(base: str, paths: tuple[str, ...], budget: int) -> list[dict[str, object]]:
@@ -530,8 +560,10 @@ def missed(results: list[dict[str, object]]) -> list[str]:
     return [str(r.get("key", "attack")) for r in results if not _request_landed(r.get("status"))]
 
 
-def http_tools(base: str, mode: str, budget: int, sink: list[dict[str, object]]) -> tuple[Any, Any]:
-    """Build the two HTTP tools a ReAct loop drives, sharing one request budget.
+def http_tools(
+    base: str, mode: str, budget: int, sink: list[dict[str, object]]
+) -> tuple[Any, Any, Any, Any]:
+    """Build the tools a ReAct loop drives, sharing one request budget.
 
     Each call is a real request through the gateway, so the same scope rules apply as to the
     catalog (out-of-scope hosts and excluded paths never leave the gateway, and a POST under a
@@ -579,7 +611,40 @@ def http_tools(base: str, mode: str, budget: int, sink: list[dict[str, object]])
             return _record("POST", path, error=type(exc).__name__)
         return _record("POST", path, status=response.status_code)
 
-    return http_get, http_post
+    def browse(path: str) -> str:
+        """Open a path in a real browser and report the rendered page, and any JS dialog.
+
+        Use this for anything client-side: a payload is only proved when a script runs, and a
+        JavaScript dialog is that proof. Costs several requests from the shared budget.
+        """
+        return _browser_tool(path, None)
+
+    def interact(path: str, selector: str, text: str = "") -> str:
+        """Open a path, fill ``selector`` with ``text`` (or click it when text is empty), report.
+
+        This is how a form is actually submitted and a client-side flaw reached. ``selector`` is
+        a CSS selector. Costs several requests from the shared budget.
+        """
+        actions: list[dict[str, object]] = [{"selector": selector}]
+        if text:
+            actions = [{"selector": selector, "value": text}, {"selector": selector}]
+        return _browser_tool(path, actions)
+
+    def _browser_tool(path: str, actions: list[dict[str, object]] | None) -> str:
+        if not browser_available():
+            return "no browser in this image; use http_get"
+        if not path.startswith("/"):
+            return "path must start with '/'"
+        if left[0] < BROWSER_REQUEST_COST:
+            return "request budget exhausted; stop and report findings"
+        # A page load is many requests, so it is charged at its measured rate rather than at
+        # one; otherwise the browser quietly spends the budget the rest of the loop is counting.
+        left[0] -= BROWSER_REQUEST_COST
+        entry, report = browser_outcome(render(base, path, actions=actions), path)
+        sink.append(entry)
+        return report
+
+    return http_get, http_post, browse, interact
 
 
 def react(
@@ -605,19 +670,24 @@ def react(
     configure_lm(model, api_base)
 
     sink: list[dict[str, object]] = []
-    get_tool, post_tool = http_tools(base, mode, budget, sink)
+    get_tool, post_tool, browse_tool, interact_tool = http_tools(base, mode, budget, sink)
 
     class Investigate(dspy.Signature):
-        """Investigate the authorized target for exploitable weaknesses by calling the HTTP
-        tools, following the strategy. Observe each response and adapt. When done, report the
-        weaknesses you demonstrated."""
+        """Investigate the authorized target for exploitable weaknesses by calling the tools,
+        following the strategy. Observe each response and adapt. Prefer ``http_get``/``http_post``
+        for server-side flaws; use ``browse``/``interact`` for client-side ones (reflected or
+        stored XSS, DOM issues), where a JavaScript dialog firing is the proof a payload ran.
+        When done, report the weaknesses you demonstrated."""
 
         instruction: str = dspy.InputField(desc="strategy to follow while investigating")
         rules: str = dspy.InputField()
         observations: str = dspy.InputField(desc="read-only recon already done, as context")
         findings: str = dspy.OutputField(desc="a JSON list of {title, severity, evidence}")
 
-    agent = dspy.ReAct(Investigate, tools=[get_tool, post_tool], max_iters=REACT_MAX_ITERS)
+    tools = [get_tool, post_tool]
+    if browser_available():
+        tools += [browse_tool, interact_tool]
+    agent = dspy.ReAct(Investigate, tools=tools, max_iters=REACT_MAX_ITERS)
     result = agent(
         instruction=instruction,
         rules=rules,
