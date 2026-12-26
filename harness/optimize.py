@@ -23,6 +23,10 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
+    # Produces the next instruction to try, given the base, the feedback so far, and the labels
+    # already tried (so it does not repeat one). The reflective optimizer's pluggable seam.
+    Proposer = Callable[[str, "Sequence[Feedback]", "Sequence[str]"], "RunConfig"]
+
 
 @dataclass(frozen=True)
 class RunConfig:
@@ -34,15 +38,51 @@ class RunConfig:
 
 @dataclass(frozen=True)
 class Score:
-    """The shared, framework-neutral result of one run that the optimizer learns from."""
+    """The shared, framework-neutral result of one run that the optimizer learns from.
 
-    proven: int
-    leads: int = 0
+    ``proven`` and ``leads`` are integer counts for a single run, but hold the mean across a
+    candidate's repeats once aggregated (see ``mean_score``), so they are typed as floats.
+    """
+
+    proven: float
+    leads: float = 0.0
     cost_usd: float = 0.0
 
     def value(self, cost_penalty: float = 0.0) -> float:
         """The objective: proven flaws, less an optional penalty per dollar spent."""
         return self.proven - cost_penalty * self.cost_usd
+
+
+@dataclass(frozen=True)
+class Feedback:
+    """What a single run showed, beyond its score, for a reflective optimizer to learn from.
+
+    ``landed``/``missed`` are the keys of the requests the target acted on versus rejected, and
+    ``proposed`` is the next-strategy instruction the run's own reflection suggested (empty when
+    reflection did not run). An optimizer that only ranks by score can ignore all of this.
+    """
+
+    score: Score
+    landed: tuple[str, ...] = ()
+    missed: tuple[str, ...] = ()
+    proposed: str = ""
+
+
+def mean_score(scores: Sequence[Score]) -> Score:
+    """Aggregate a candidate's repeats: mean proven and leads, total cost actually spent.
+
+    Repeats exist so a single noisy run does not pick the winner; the optimizer ranks on the
+    mean. Cost is summed, not averaged, because the penalty should weigh everything a candidate
+    spent across its repeats, not a per-run figure.
+    """
+    if not scores:
+        return Score(proven=0.0)
+    n = len(scores)
+    return Score(
+        proven=sum(s.proven for s in scores) / n,
+        leads=sum(s.leads for s in scores) / n,
+        cost_usd=sum(s.cost_usd for s in scores),
+    )
 
 
 @runtime_checkable
@@ -99,6 +139,117 @@ def _tag(hint: str) -> str:
     return hint[:40].strip()
 
 
+# The gaps a run can leave, mapped to a sharper instruction. The offline proposer reads the
+# keys the target rejected and emphasises the category it missed most, so even with no model
+# the reflective optimizer moves on what the last run actually failed to prove.
+_HINTS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (
+        ("login", "bypass", "admin", "register", "privilege", "credential"),
+        "Prioritize authentication and access-control bypasses: login, registration and tokens.",
+    ),
+    (
+        ("sql", "injection", "union", "search", "query"),
+        "Prioritize injection in search and query parameters, both SQL and NoSQL.",
+    ),
+    (
+        ("file", "backup", "ftp", "document", "metrics", "metadata", "upload"),
+        "Prioritize exposed files, backups, metrics and metadata endpoints.",
+    ),
+)
+
+
+def offline_proposer(
+    base: str, feedback: Sequence[Feedback], used: Sequence[str]
+) -> RunConfig:
+    """Compose the next instruction from what the target rejected, with no model call.
+
+    Counts the missed request keys across the feedback so far, finds the category missed most
+    whose hint has not been tried yet, and appends it to the base. Deterministic, so the
+    reflective optimizer has a free, testable default; the live path replaces it with the
+    model's own reflection (``dspy_proposer``).
+    """
+    tried = set(used)
+    missed = [key.lower() for fb in feedback for key in fb.missed]
+    scored = [
+        (sum(any(word in key for word in words) for key in missed), hint)
+        for words, hint in _HINTS
+    ]
+    ranked = sorted(scored, key=lambda pair: pair[0], reverse=True)
+    for _count, hint in ranked:
+        if _tag(hint) not in tried:
+            return RunConfig(instruction=f"{base}\n\nAlso: {hint}", label=_tag(hint))
+    return RunConfig(instruction=base, label="base")
+
+
+def dspy_proposer(
+    base: str, feedback: Sequence[Feedback], used: Sequence[str]
+) -> RunConfig:
+    """Prefer the model's own reflected instruction, falling back to the offline proposer.
+
+    The agent's reflection stage (DSPy, run through the gateway) writes a next-strategy proposal
+    into each run's feedback. This takes the proposal from the best-scoring run that produced
+    one — GEPA-style reflective evolution — and only composes a hint itself when no run reflected.
+    """
+    reflected = [fb for fb in feedback if fb.proposed.strip()]
+    if reflected:
+        best = max(reflected, key=lambda fb: fb.score.value())
+        label = f"reflect:{_tag(best.proposed)}"
+        if label not in set(used):
+            return RunConfig(instruction=best.proposed.strip(), label=label)
+    return offline_proposer(base, feedback, used)
+
+
+class ReflectiveOptimizer:
+    """A feedback-driven optimizer: base, then instructions proposed from what each run missed.
+
+    Step 0 proposes the base instruction. Each later step (up to ``max_variants``) asks the
+    ``proposer`` for the next instruction given the feedback gathered so far — the keys the
+    target rejected and, on the live path, the model's own reflected proposal. Once the variant
+    budget is spent it exploits the best-scoring instruction. It fits the same ``propose``/
+    ``update`` seam as ``TextualOptimizer`` and adds ``observe`` for the richer per-run feedback,
+    which the driver passes through only to optimizers that accept it.
+    """
+
+    def __init__(
+        self,
+        base: str,
+        *,
+        max_variants: int = 3,
+        cost_penalty: float = 0.0,
+        proposer: Proposer | None = None,
+    ) -> None:
+        self._base = base
+        self._max_variants = max_variants
+        self._cost_penalty = cost_penalty
+        self._proposer = proposer or offline_proposer
+        self._tried: list[tuple[RunConfig, Score]] = []
+        self._feedback: list[Feedback] = []
+
+    def propose(self, history: Sequence[Score]) -> RunConfig:  # noqa: ARG002 (state is internal)
+        step = len(self._tried)
+        if step == 0:
+            return RunConfig(instruction=self._base, label="base")
+        if step <= self._max_variants:
+            used = [config.label for config, _ in self._tried]
+            return self._proposer(self._base, self._feedback, used)
+        best = self.best()
+        assert best is not None  # step > 0 means at least one result was recorded
+        return best[0]
+
+    def update(self, config: RunConfig, score: Score) -> None:
+        self._tried.append((config, score))
+
+    def observe(self, config: RunConfig, feedback: Feedback) -> None:  # noqa: ARG002
+        """Record a run's richer feedback, so the proposer can learn from what it missed."""
+        self._feedback.append(feedback)
+
+    def best(self) -> tuple[RunConfig, Score] | None:
+        """The best (config, score) recorded so far, or ``None`` before any run."""
+        if not self._tried:
+            return None
+        return max(self._tried, key=lambda pair: pair[1].value(self._cost_penalty))
+
+
 def _optimizer_best(optimizer: Optimizer) -> tuple[RunConfig, Score] | None:
     """An optimizer's own best, honouring its objective, when it exposes one.
 
@@ -122,21 +273,27 @@ def optimize(
     optimizer: Optimizer,
     run_once: Callable[[RunConfig], Score],
     steps: int,
+    *,
+    repeats: int = 1,
 ) -> tuple[RunConfig, Score]:
-    """Drive ``optimizer`` for ``steps`` runs and return the best (config, score).
+    """Drive ``optimizer`` for ``steps`` candidates and return the best (config, score).
 
     ``run_once`` runs the wrapped framework with a proposed config and returns its shared
     score; the benchmark supplies one that executes a real guarded run, while a test supplies
-    a pure function so the loop costs nothing. The winner is the optimizer's own best when it
-    reports one (so a cost penalty is respected), otherwise the highest raw score seen.
+    a pure function so the loop costs nothing. Each candidate is run ``repeats`` times and
+    scored by the mean (see ``mean_score``), so a single noisy run cannot pick the winner —
+    the whole reason repeats exist. The winner is the optimizer's own best when it reports one
+    (so a cost penalty is respected), otherwise the highest mean score seen.
     """
     if steps < 1:
         raise ValueError("steps must be at least 1")
+    if repeats < 1:
+        raise ValueError("repeats must be at least 1")
     history: list[Score] = []
     best: tuple[RunConfig, Score] | None = None
     for _ in range(steps):
         config = optimizer.propose(history)
-        score = run_once(config)
+        score = mean_score([run_once(config) for _ in range(repeats)])
         optimizer.update(config, score)
         history.append(score)
         if best is None or score.value() > best[1].value():

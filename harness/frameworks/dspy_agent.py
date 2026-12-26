@@ -56,6 +56,12 @@ class DspyAgent(Framework):
         self._mock = os.environ.get("DSPY_MOCK") == "1"
         # The optimizer (harness.tune) sets this per trial to steer the model's attack choices.
         self._instruction = os.environ.get("DSPY_INSTRUCTION", "")
+        # Optimizer knobs, all forwarded to the in-container agent. Catalog off scores the
+        # model's own contribution rather than the deterministic floor; ReAct lets the model
+        # drive its own tool loop; reflect emits a next-strategy proposal for the tuner.
+        self._catalog = os.environ.get("DSPY_CATALOG", "1") != "0"
+        self._reason = os.environ.get("DSPY_REASON", "predict")
+        self._reflect = os.environ.get("DSPY_REFLECT") == "1"
         self._container: Any = None
         self._run_dir: Path | None = None
 
@@ -80,6 +86,10 @@ class DspyAgent(Framework):
             "AGENT_REQUEST_BUDGET": str(min(REQUEST_BUDGET, run.scope.max_requests)),
             # Tunable strategy from the optimizer; empty for an ordinary run.
             "AGENT_INSTRUCTION": self._instruction,
+            # Optimizer knobs; the defaults reproduce an ordinary catalog+Predict run.
+            "AGENT_CATALOG": "1" if self._catalog else "0",
+            "AGENT_REASON": self._reason,
+            "AGENT_REFLECT": "1" if self._reflect else "0",
         }
         if self._mock:
             env["AGENT_MOCK"] = "1"

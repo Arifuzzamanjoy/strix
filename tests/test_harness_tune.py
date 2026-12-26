@@ -6,8 +6,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from harness import tune
+from harness.frameworks.dspy_agent import SAVED as DSPY_FINDINGS
 from harness.lab import Challenge
-from harness.optimize import RunConfig, Score
+from harness.optimize import Feedback, ReflectiveOptimizer, RunConfig, Score
 
 
 if TYPE_CHECKING:
@@ -72,13 +73,67 @@ def test_run_once_skips_when_budget_is_gone(monkeypatch: pytest.MonkeyPatch) -> 
     lab = _FakeLab([Challenge("a", "Alpha")])
     ran: list[str] = []
     monkeypatch.setattr(tune, "run_dspy", lambda *_a, **_k: ran.append("ran") or 0)
-    # Live, baseline 1.0, already spent to 1.30, ceiling 0.20 -> no budget left.
-    monkeypatch.setattr(tune, "key_spent", lambda _k: 1.30)
+    # The guard reads the gateway spend already run up, not the lagging key meter: $0.30 spent
+    # against a $0.20 ceiling leaves nothing, so the trial is skipped before it runs.
     tuner = _tuner(lab, mock=False, baseline=1.0, stop_at=0.20)
+    tuner.spent_gateway = 0.30
     score = tuner.run_once(RunConfig(instruction="go", label="auth"))
     assert score == Score(proven=0)
     assert ran == []  # budget guard stopped it before running
     assert tuner.trials[0].skipped is True
+
+
+def test_run_once_counts_gateway_spend_not_the_meter(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Cost and the budget guard come from the gateway's per-run figure, so a cheap live trial is
+    # recorded at its real cost and accumulates — the lagging account meter is never consulted.
+    lab = _FakeLab([Challenge("a", "Alpha")])
+    monkeypatch.setattr(tune, "run_dspy", lambda *_a, **_k: 0)
+    monkeypatch.setattr(tune, "newest_run", lambda _f, _a: Path("run"))
+    monkeypatch.setattr(tune, "parse_run", lambda _p: {"gateway_spend": 0.004, "key_spend": 0.0})
+    reads: list[str] = []
+    monkeypatch.setattr(tune, "key_spent", lambda _k: reads.append("read") or 0.0)
+    tuner = _tuner(lab, mock=False, baseline=1.0, stop_at=0.20)
+    score = tuner.run_once(RunConfig(instruction="go", label="base"))
+    assert score.cost_usd == 0.004
+    assert tuner.spent_gateway == 0.004
+    assert reads == []  # the lagging key meter was never consulted for the trial
+
+
+def test_run_once_credits_only_beyond_the_catalog_floor(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The target marks three solved; two are the known catalog floor, so "beyond-catalog" credits
+    # only the one the model's own choice added.
+    lab = _FakeLab([Challenge("a", "Alpha"), Challenge("b", "Bravo"), Challenge("c", "Charlie")])
+    monkeypatch.setattr(tune, "run_dspy", lambda *_a, **_k: 0)
+    monkeypatch.setattr(tune, "newest_run", lambda _f, _a: Path("run"))
+    monkeypatch.setattr(tune, "parse_run", lambda _p: {"leads": 0, "gateway_spend": 0.0})
+    tuner = _tuner(lab)
+    tuner.credit = "beyond-catalog"
+    tuner.floor_keys = frozenset({"a", "b"})
+    score = tuner.run_once(RunConfig(instruction="go", label="base"))
+    assert score.proven == 1  # only "c" is past the floor
+
+
+def test_run_once_hands_feedback_to_a_reflective_optimizer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The run's landed/missed and reflected proposal reach an optimizer that accepts feedback.
+    (tmp_path / DSPY_FINDINGS).write_text(
+        '{"landed": ["doc"], "missed": ["sqli"], "proposed_instruction": "try auth next"}',
+        encoding="utf-8",
+    )
+    lab = _FakeLab([Challenge("a", "Alpha")])
+    monkeypatch.setattr(tune, "run_dspy", lambda *_a, **_k: 0)
+    monkeypatch.setattr(tune, "newest_run", lambda _f, _a: tmp_path)
+    monkeypatch.setattr(tune, "parse_run", lambda _p: {"leads": 0, "gateway_spend": 0.0})
+    seen: list[Feedback] = []
+    optimizer = ReflectiveOptimizer("base")
+    monkeypatch.setattr(optimizer, "observe", lambda _c, fb: seen.append(fb))
+    tuner = _tuner(lab)
+    tuner.optimizer = optimizer
+    tuner.run_once(RunConfig(instruction="go", label="base"))
+    assert len(seen) == 1
+    assert seen[0].landed == ("doc",) and seen[0].missed == ("sqli",)
+    assert seen[0].proposed == "try auth next"
 
 
 def test_render_report_shows_before_after_and_rows() -> None:

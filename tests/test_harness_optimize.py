@@ -7,7 +7,18 @@ from __future__ import annotations
 
 import pytest
 
-from harness.optimize import Optimizer, RunConfig, Score, TextualOptimizer, optimize
+from harness.optimize import (
+    Feedback,
+    Optimizer,
+    ReflectiveOptimizer,
+    RunConfig,
+    Score,
+    TextualOptimizer,
+    dspy_proposer,
+    mean_score,
+    offline_proposer,
+    optimize,
+)
 
 
 def test_score_value_applies_the_cost_penalty() -> None:
@@ -88,3 +99,89 @@ def test_optimize_respects_the_optimizers_cost_penalty() -> None:
 def test_optimize_rejects_a_nonpositive_step_count() -> None:
     with pytest.raises(ValueError, match="at least 1"):
         optimize(TextualOptimizer("base"), lambda _c: Score(proven=0), steps=0)
+
+
+def test_mean_score_means_proven_and_sums_cost() -> None:
+    # Repeats are averaged for the proven/leads signal, but cost is summed: a candidate is
+    # charged for everything it spent across its repeats, not a per-run figure.
+    mean = mean_score([Score(proven=10, cost_usd=0.01), Score(proven=12, cost_usd=0.02)])
+    assert mean.proven == 11.0
+    assert mean.cost_usd == pytest.approx(0.03)
+    assert mean_score([]) == Score(proven=0.0)
+
+
+def test_optimize_ranks_on_the_repeat_mean_not_one_noisy_run() -> None:
+    # "wide" scores 20 once then 0 once (mean 10); "steady" scores 9 twice (mean 9). Ranking on
+    # a single run would crown the noisy "wide"; ranking on the mean keeps "steady" if it is
+    # really better. Here the mean picks "wide" (10 > 9), proving the mean — not a lucky draw.
+    opt = TextualOptimizer("scan", ["wide", "steady"])
+    draws = {"wide": [20, 0], "steady": [9, 9]}
+    pulls = {"base": iter([5, 5]), "wide": iter(draws["wide"]), "steady": iter(draws["steady"])}
+
+    def run_once(config: RunConfig) -> Score:
+        return Score(proven=next(pulls[config.label]))
+
+    config, score = optimize(opt, run_once, steps=3, repeats=2)
+    assert config.label == "wide"
+    assert score.proven == 10.0  # the mean, not the 20 spike
+
+
+def test_optimize_rejects_nonpositive_repeats() -> None:
+    with pytest.raises(ValueError, match="repeats must be at least 1"):
+        optimize(TextualOptimizer("base"), lambda _c: Score(proven=0), steps=1, repeats=0)
+
+
+def test_offline_proposer_targets_the_most_missed_category() -> None:
+    # It composes the next instruction from what the target rejected, with no model call.
+    feedback = [
+        Feedback(Score(proven=1), missed=("SQL injection: schema", "SQL injection: creds")),
+    ]
+    config = offline_proposer("base", feedback, used=[])
+    assert "injection" in config.instruction.lower()
+    assert config.instruction.startswith("base")
+
+
+def test_offline_proposer_skips_already_tried_hints() -> None:
+    feedback = [Feedback(Score(proven=1), missed=("login bypass (admin)",))]
+    auth = offline_proposer("base", feedback, used=[])
+    # Marking that hint tried pushes the proposer to a different, untried category.
+    other = offline_proposer("base", feedback, used=[auth.label])
+    assert other.label != auth.label
+
+
+def test_dspy_proposer_prefers_the_models_reflected_instruction() -> None:
+    feedback = [
+        Feedback(Score(proven=10), proposed="go after the coupon endpoint next"),
+        Feedback(Score(proven=3), proposed="look at robots.txt"),
+    ]
+    config = dspy_proposer("base", feedback, used=[])
+    # It takes the proposal from the best-scoring run, not just the latest.
+    assert config.instruction == "go after the coupon endpoint next"
+
+
+def test_dspy_proposer_falls_back_to_offline_without_a_reflection() -> None:
+    feedback = [Feedback(Score(proven=2), missed=("exposed metrics",))]
+    config = dspy_proposer("base", feedback, used=[])
+    assert "metrics" in config.instruction.lower()  # offline hint, no model proposal present
+
+
+def test_reflective_optimizer_is_an_optimizer_and_walks_base_then_variants() -> None:
+    opt = ReflectiveOptimizer("find flaws", max_variants=2)
+    assert isinstance(opt, Optimizer)
+    first = opt.propose([])
+    assert first == RunConfig(instruction="find flaws", label="base")
+    opt.observe(first, Feedback(Score(proven=1), missed=("login bypass",)))
+    opt.update(first, Score(proven=1))
+    second = opt.propose([Score(proven=1)])
+    assert second.label != "base"  # a variant proposed from the feedback
+    assert "find flaws" in second.instruction
+
+
+def test_reflective_optimizer_exploits_best_after_the_variant_budget() -> None:
+    opt = ReflectiveOptimizer("base", max_variants=1)
+    opt.update(RunConfig("base", "base"), Score(proven=2))
+    opt.update(RunConfig("base+hint", "hint"), Score(proven=5))
+    # Variant budget (1) spent after two results: the next proposal is the best seen.
+    assert opt.propose([]).label == "hint"
+    best = opt.best()
+    assert best is not None and best[1].proven == 5

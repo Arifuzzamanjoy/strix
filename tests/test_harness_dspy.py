@@ -277,6 +277,87 @@ def test_proposed_attacks_respect_an_exhausted_budget() -> None:
     assert len(runner.parse_attacks(text, "non-invasive", limit=1)) == 1
 
 
+def test_adapter_reads_optimizer_knobs(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The host env the tuner sets is read into the adapter and forwarded to the container.
+    monkeypatch.setenv("DSPY_CATALOG", "0")
+    monkeypatch.setenv("DSPY_REASON", "react")
+    monkeypatch.setenv("DSPY_REFLECT", "1")
+    agent = dspy_agent.DspyAgent()
+    assert agent._catalog is False
+    assert agent._reason == "react"
+    assert agent._reflect is True
+    # The defaults reproduce an ordinary run.
+    for name in ("DSPY_CATALOG", "DSPY_REASON", "DSPY_REFLECT"):
+        monkeypatch.delenv(name, raising=False)
+    plain = dspy_agent.DspyAgent()
+    assert plain._catalog is True and plain._reason == "predict" and plain._reflect is False
+
+
+def test_runner_landed_and_missed_split_results() -> None:
+    runner = _load_runner()
+    results = [
+        {"key": "doc", "status": 200},
+        {"key": "err", "status": 500},  # a server error is itself the flaw: it landed
+        {"key": "miss", "status": 404},
+        {"key": "down", "error": "ConnectionError"},
+    ]
+    assert runner.landed(results) == ["doc", "err"]
+    assert runner.missed(results) == ["miss", "down"]
+
+
+def test_runner_http_get_tool_caps_budget_and_records(monkeypatch: pytest.MonkeyPatch) -> None:
+    runner = _load_runner()
+    monkeypatch.setattr(
+        runner.requests, "get", lambda *_a, **_k: SimpleNamespace(status_code=200, text="ok")
+    )
+    sink: list[dict[str, Any]] = []
+    get_tool, _post = runner.http_tools("http://t", "non-invasive", budget=2, sink=sink)
+    assert get_tool("no-slash").startswith("path")  # rejected, no request, no budget spent
+    assert "status 200" in get_tool("/a")
+    assert "status 200" in get_tool("/b")
+    assert "exhausted" in get_tool("/c").lower()  # the loop cannot pass the request cap
+    assert [r["path"] for r in sink] == ["/a", "/b"]
+
+
+def test_runner_http_post_tool_gated_on_active_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    runner = _load_runner()
+    posts: list[str] = []
+    monkeypatch.setattr(
+        runner.requests,
+        "post",
+        lambda url, json, timeout: posts.append(url) or SimpleNamespace(status_code=201),  # noqa: ARG005
+    )
+    sink: list[dict[str, Any]] = []
+    _get, post_passive = runner.http_tools("http://t", "non-invasive", budget=3, sink=sink)
+    assert "not allowed" in post_passive("/api/Users", {"a": "b"}).lower()
+    assert posts == [] and sink == []  # refused before leaving the tool, no budget spent
+    _get2, post_active = runner.http_tools("http://t", "active", budget=3, sink=sink)
+    assert "status 201" in post_active("/api/Users", {"a": "b"})
+    assert posts == ["http://t/api/Users"]
+
+
+def test_runner_catalog_off_scores_the_model_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catalog off means the deterministic floor does not run, so the proven count reflects only
+    # what the model's own choices land. With the model mocked off, nothing is attacked.
+    runner = _load_runner()
+    monkeypatch.setattr(
+        runner.requests, "get", lambda *_a, **_k: SimpleNamespace(status_code=200, text="ok")
+    )
+    out = tmp_path / "findings.json"
+    monkeypatch.setenv("TARGET_URL", "http://juice.test:3001")
+    monkeypatch.setenv("AGENT_OUT", str(out))
+    monkeypatch.setenv("AGENT_MOCK", "1")
+    monkeypatch.setenv("AGENT_MODE", "active")
+    monkeypatch.setenv("AGENT_CATALOG", "0")
+    assert runner.main() == 0
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["catalog"] == {"sent": 0, "total": 0}
+    assert data["attacks"] == []  # no catalog ran, and the mocked model adds none
+    assert data["landed"] == [] and data["missed"] == []
+
+
 def test_exploit_catalog_is_funded_before_recon() -> None:
     """A tight request cap must not quietly cut the catalog short.
 
