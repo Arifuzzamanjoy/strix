@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 
 from docker import errors
 
+from harness import hardening
 from harness.fence import LABEL, LLM_HOST, LLM_PORT
 from harness.frameworks.base import Framework, Manifest, Outcome
 from strix.runtime.docker_connection import connect_docker
@@ -33,6 +34,12 @@ IMAGE = "strix-dspy-agent"
 CONTAINER_PREFIX = "dspy-agent-"
 OUT_FILE = "/out/findings.json"
 SAVED = "dspy-findings.json"
+# The image's non-root user, and the browser's writable scratch. Chromium insists on a writable
+# home and profile directory, so with a read-only root those are the one tmpfs it gets — small
+# on purpose, and gone when the container exits.
+AGENT_USER = "agent"
+BROWSER_SCRATCH = "/home/agent"
+BROWSER_SCRATCH_SIZE = "256m"
 # Total target requests the agent may make (recon + exploit catalog + model-proposed extras);
 # the runner allocates across the three stages and the gateway's own cap bounds it as well.
 REQUEST_BUDGET = 40
@@ -66,6 +73,9 @@ class DspyAgent(Framework):
         self._demos = os.environ.get("DSPY_DEMOS", "")
         self._container: Any = None
         self._run_dir: Path | None = None
+        # What confinement the container actually ran under, recorded so a result says so
+        # rather than leaving it to be inferred from the adapter source.
+        self._hardening = ""
 
     def problems(self) -> list[str]:
         try:
@@ -93,19 +103,32 @@ class DspyAgent(Framework):
             "AGENT_REASON": self._reason,
             "AGENT_REFLECT": "1" if self._reflect else "0",
             "AGENT_DEMOS": self._demos,
+            # The browser needs a home it can write: the root filesystem is read-only, so this
+            # is the one tmpfs it gets, and HOME has to name it because `--user` does not set it.
+            "HOME": BROWSER_SCRATCH,
         }
         if self._mock:
             env["AGENT_MOCK"] = "1"
+        # Confinement comes from harness.hardening, not from this adapter: every capability
+        # dropped, no-new-privileges, a read-only root, and non-root inside. ``/out`` is an
+        # anonymous volume because the findings are copied out after the agent exits and a
+        # tmpfs would be gone by then; the browser's scratch space is tmpfs because it must not
+        # outlive the run.
+        guard = hardening.sandbox_kwargs(
+            run.scope,
+            keep=[str(Path(OUT_FILE).parent)],
+            scratch={BROWSER_SCRATCH: f"size={BROWSER_SCRATCH_SIZE}"},
+            user=AGENT_USER,
+        )
+        self._hardening = hardening.describe(guard)
         self._container = run.fence.client.containers.run(
             self._image,
             name=f"{CONTAINER_PREFIX}{run.run_id}",
             labels={LABEL: run.run_id},
             network=run.fence.network,
-            mem_limit=run.scope.memory,
-            nano_cpus=int(run.scope.cpus * 1e9),
-            pids_limit=run.scope.pids,
             environment=env,
             detach=True,
+            **guard,
         )
 
     def poll(self) -> int | None:
@@ -142,6 +165,9 @@ class DspyAgent(Framework):
         )
         note += _model_note(data.get("model"))
         note += _catalog_note(data.get("catalog"))
+        note += _browser_note(data.get("browser"))
+        if self._hardening:
+            note += f" Sandbox: {self._hardening}."
         summary = {"technical_analysis": _format(findings)} if findings else {}
         return Outcome(summary=summary, findings=findings, leads=len(findings), note=note)
 
@@ -214,6 +240,27 @@ def _catalog_note(catalog: Any) -> str:
         f" Request cap covered only {sent} of {total} catalog attacks, "
         "so the proven count is below the catalog floor."
     )
+
+
+def _browser_note(browser: Any) -> str:
+    """Say whether the headless browser ran, so a comparison is not read across two capabilities.
+
+    An image built before the browser existed still runs, and its findings are still valid — but
+    it saw only the HTML the server sent, not the DOM scripts build. A result that does not say
+    which of the two it was invites exactly the wrong comparison.
+    """
+    if not isinstance(browser, dict):
+        return ""
+    if not browser.get("available"):
+        return " No headless browser in this image: pages were read unrendered."
+    pages = browser.get("pages")
+    if not isinstance(pages, int) or pages < 1:
+        return " Headless browser available but unused this run."
+    if error := browser.get("error"):
+        return f" Headless browser rendered {pages} page(s) with an error ({error})."
+    forms = browser.get("forms")
+    extra = f", finding {len(forms)} form/route target(s)" if isinstance(forms, list) else ""
+    return f" Headless browser rendered {pages} page(s){extra}."
 
 
 def _read_findings(path: Path) -> dict[str, Any]:

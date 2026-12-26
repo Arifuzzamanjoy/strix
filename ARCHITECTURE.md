@@ -231,6 +231,12 @@ with Strix and Cairn behaving exactly as before:
   impl).
 - **License gate** (§2.5, §2.4) — `license_gate()` keeps `commercial_ok=False` adapters off
   unless `--allow-noncommercial` is passed.
+- **Container confinement** — `harness/hardening.py`: one place decides how an agent container
+  is confined (all capabilities dropped, `no-new-privileges`, read-only root with declared
+  writable paths, non-root user, the scope's resource caps), so a new adapter inherits it
+  instead of re-deciding it. The gateway was already hardened; the containers running agent
+  code were not. See [`SANDBOX.md`](SANDBOX.md) for the research behind each control, what this
+  host can and cannot enforce, and the two items that need a daemon change.
 - **Optimizer seam** (§2.4) — `harness/optimize.py`: the `Optimizer` protocol, a shared
   `Score`, and `TextualOptimizer`, a minimal textual-gradient hill climb (base instruction,
   one refinement per step, then exploit the best). No model or network, so the benchmark can

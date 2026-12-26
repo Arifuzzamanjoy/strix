@@ -23,6 +23,7 @@ import requests
 import yaml
 from docker import errors
 
+from harness import hardening
 from harness.fence import IMAGE, LABEL, LLM_HOST, LLM_PORT
 from harness.frameworks.base import Framework, Manifest, Outcome
 from strix.runtime.docker_connection import connect_docker
@@ -161,9 +162,11 @@ class Cairn(Framework):
             name=f"{CONTAINER_PREFIX}{project_id}",
             labels={LABEL: run.run_id},
             network=run.fence.network,
-            mem_limit=run.scope.memory,
-            nano_cpus=int(run.scope.cpus * 1e9),
-            pids_limit=run.scope.pids,
+            # Capabilities and privilege escalation are closed off here as they are for the
+            # DSPy agent. The root filesystem stays writable: this is an external image running
+            # its own server, and its writable paths are not ours to enumerate — claiming a
+            # read-only root we cannot validate would be worse than saying so.
+            **hardening.sandbox_kwargs(run.scope, read_only=False),
             environment={
                 "CURL_CA_BUNDLE": CA_PATH,
                 "SSL_CERT_FILE": CA_PATH,

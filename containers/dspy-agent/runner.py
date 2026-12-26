@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -141,6 +143,26 @@ REASONING_MAX_TOKENS = 16000
 REACT_MAX_REQUESTS = 12
 REACT_MAX_ITERS = 8
 
+# The headless browser. It renders one page per call and costs a target request like any other,
+# so it is budgeted the same way; the snippet cap keeps a rendered DOM from swallowing the whole
+# model context.
+CHROMIUM = "/usr/bin/chromium"
+BROWSER_PROFILE = "/home/agent/.chromium"
+# A page load is many requests and the gateway rate-limits to the scope's requests_per_second
+# (2 by default), so a render that takes 6 seconds against the target directly takes most of a
+# minute through the fence. Measured on this target: a full render cost ~42 gateway requests
+# before images and fonts were switched off, ~24 after.
+BROWSER_TIMEOUT = 25
+BROWSER_SNIPPET = 2000
+# What one render costs the agent's own request budget. The browser fetches subresources the
+# agent never asked for, so without a charge here a render silently spends budget that the
+# AGENT_REQUEST_BUDGET accounting cannot see — the gateway's cap would still hold the fence, but
+# the agent's own arithmetic would be a fiction. Images, fonts and media are switched off below
+# to keep the real figure near this one. Measured through the fence on this target: 8 gateway
+# requests for one render, which is what this is set to.
+BROWSER_REQUEST_COST = 8
+FORM_ACTION = re.compile(r"""(?:action|data-url|href)=["']([^"'<>\s]{2,120})["']""", re.I)
+
 # How many times to ask again when the provider answers with an empty body (see ``retrying``).
 # Three is two retries: enough to clear a transient empty reply, few enough that a model that
 # is genuinely refusing cannot run up the bill.
@@ -239,6 +261,77 @@ def demo_text(raw: str) -> str:
         lines.append("Known to be refused (do not spend requests on these):")
         lines += [f"  {d.get('method', 'GET')} {d.get('path', '')}" for d in rejected]
     return "\n".join(lines)
+
+
+def render(base: str, path: str, *, timeout: int = BROWSER_TIMEOUT) -> dict[str, object]:
+    """Load one page in headless Chromium and return the DOM after scripts have run.
+
+    ``requests`` sees the HTML the server sent; a single-page app's real attack surface is what
+    the scripts then build — forms, routes and fetch calls that never appear in the response
+    body. This is the capability the leading pentest agents ship a browser for.
+
+    The browser inherits the fence rather than being trusted to respect it. The agent's network
+    is internal, the target's host name resolves to the gateway, and the gateway applies the
+    same scope rules to a browser request as to a ``requests`` one, so there is no "browser
+    path" around the allowlist to get wrong. ``--no-sandbox`` is needed because the container
+    drops every capability, which is the trade the sandboxed-agent projects make too: the
+    container, not Chromium's own sandbox, is the boundary.
+    """
+    url = base.rstrip("/") + path
+    command = [
+        CHROMIUM,
+        "--headless",
+        "--no-sandbox",  # no CAP_SYS_ADMIN: the container is the boundary, by design
+        "--disable-gpu",
+        "--disable-dev-shm-usage",
+        "--hide-scrollbars",
+        "--no-first-run",
+        # Scripts must run — that is the whole point of a browser here — but images, fonts and
+        # media are bytes the agent will never read, and each one is a gateway request against
+        # the scope's rate limit and cap.
+        "--blink-settings=imagesEnabled=false",
+        "--disable-remote-fonts",
+        "--autoplay-policy=user-gesture-required",
+        f"--user-data-dir={BROWSER_PROFILE}",
+        # --timeout, not --virtual-time-budget: virtual time only advances while the
+        # renderer is idle, and a page that polls or holds a socket open never lets it
+        # drain, so the browser hangs until something kills it (measured: still running
+        # after 250s on this target, against 6s with --timeout).
+        f"--timeout={timeout * 1000}",
+        "--dump-dom",
+        url,
+    ]
+    try:
+        done = subprocess.run(  # noqa: S603 (fixed argv, no shell; only the path varies)
+            command, capture_output=True, text=True, timeout=timeout + 10, check=False
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"path": path, "rendered": False, "error": type(exc).__name__}
+    dom = done.stdout
+    if done.returncode != 0 or not dom.strip():
+        # A browser that dies still "returns a page", and an empty DOM reads as a page with
+        # nothing on it rather than as a broken tool. Saying which it was is the difference
+        # between a result and a wrong result, so the exit code and the browser's own last
+        # words are recorded instead of an empty success.
+        return {
+            "path": path,
+            "rendered": False,
+            "exit": done.returncode,
+            "error": (done.stderr or "no output").strip().splitlines()[-1][:200],
+        }
+    return {
+        "path": path,
+        "rendered": True,
+        "chars": len(dom),
+        "snippet": dom[:BROWSER_SNIPPET],
+        # Forms and fetch targets a plain GET would not have shown.
+        "forms": sorted(set(FORM_ACTION.findall(dom)))[:10],
+    }
+
+
+def browser_available() -> bool:
+    """Whether this image has the browser. Older images do not, and that is not a failure."""
+    return Path(CHROMIUM).exists()
 
 
 def observe(base: str, paths: tuple[str, ...], budget: int) -> list[dict[str, object]]:
@@ -665,9 +758,28 @@ def main() -> int:
     short_by = len(attacks) - catalog_budget
 
     observations = observe(base, RECON_PATHS, recon_budget)
+    # One rendered page, when the image has a browser and recon had the budget for it. It costs
+    # a request like any other and goes through the gateway like any other; what it adds is the
+    # DOM a script-built page only has after it runs, which is where this target keeps most of
+    # its forms and routes.
+    browser: dict[str, object] = {"available": browser_available(), "pages": 0, "spent": 0}
+    # A render is only attempted when the budget can pay its documented cost, so the browser
+    # cannot quietly eat the requests the catalog was funded for.
+    if browser["available"] and budget - catalog_budget - len(observations) >= BROWSER_REQUEST_COST:
+        page = render(base, "/")
+        observations.append(page)
+        browser["spent"] = BROWSER_REQUEST_COST
+        if page.get("rendered"):
+            browser["pages"] = 1
+            browser["forms"] = page.get("forms", [])
+        else:
+            browser["error"] = page.get("error", "unknown")
     results = exploit(base, attacks, catalog_budget)
     catalog_sent = len(results)  # catalog-only count, before any model-proposed extras
-    remaining = max(0, budget - len(observations) - catalog_sent)
+    # The browser's own subresource requests are charged at their documented rate, not at
+    # one, so what is left for the model is what is really left.
+    spent = int(browser["spent"] or 0)
+    remaining = max(0, budget - len(observations) - catalog_sent - spent)
     findings = attack_findings(results)
 
     model, proposed_instruction = model_stage(
@@ -687,6 +799,7 @@ def main() -> int:
                 "observations": observations,
                 "attacks": results,
                 "model": model,
+                "browser": browser,
                 # How much of the exploit catalog the request budget could pay for. A short
                 # catalog lowers the proven count for reasons that have nothing to do with the
                 # framework or the model, so the host adapter says so rather than letting the

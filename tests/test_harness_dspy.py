@@ -4,15 +4,24 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 import sys
+from datetime import date, time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 import pytest
 from docker import errors
 
+from harness import hardening
 from harness.frameworks import dspy_agent
+from harness.scope import Scope, Window
+
+
+def _scope() -> Scope:
+    return Scope("t", ["juice.test"], Window(time(0, 0), time(23, 59)), date(2027, 1, 1))
 
 
 def test_manifest_is_permissive_peer_using_the_llm_route() -> None:
@@ -457,3 +466,98 @@ def test_runner_gives_up_after_the_retry_budget() -> None:
     with pytest.raises(RuntimeError, match="empty or null"):
         runner.retrying(always_empty, attempts=2)
     assert len(calls) == 2  # bounded, so a refusing model cannot run up the bill
+
+
+def test_runner_render_reads_the_dom_and_the_routes_scripts_built() -> None:
+    runner = _load_runner()
+    dom = '<html><body><a href="#/login"></a><form action="/rest/user/login"></form></body></html>'
+    seen: dict[str, Any] = {}
+
+    def fake_run(command: list[str], **kwargs: Any) -> Any:  # noqa: ARG001
+        seen["command"] = command
+        return SimpleNamespace(returncode=0, stdout=dom, stderr="")
+
+    with mock.patch.object(runner.subprocess, "run", fake_run):
+        page = runner.render("http://juice.test:3001", "/")
+
+    assert page["rendered"] is True
+    assert page["chars"] == len(dom)
+    # The client-side route and the form action are exactly what a plain GET would not show.
+    assert page["forms"] == ["#/login", "/rest/user/login"]
+    # The container drops every capability, so Chromium's own sandbox cannot start: the
+    # container is the boundary instead, and that has to be explicit.
+    assert "--no-sandbox" in seen["command"]
+    # Virtual time never drains on a page that polls, so the browser must be told to stop.
+    assert any(arg.startswith("--timeout=") for arg in seen["command"])
+    assert not any("virtual-time-budget" in arg for arg in seen["command"])
+    # Scripts run; images and fonts are requests against the scope's cap for bytes nobody reads.
+    assert "--blink-settings=imagesEnabled=false" in seen["command"]
+    assert seen["command"][-1] == "http://juice.test:3001/"
+
+
+def test_runner_render_reports_a_dead_browser_instead_of_an_empty_page() -> None:
+    runner = _load_runner()
+
+    def crashed(command: list[str], **kwargs: Any) -> Any:  # noqa: ARG001
+        return SimpleNamespace(
+            returncode=133, stdout="", stderr="chrome_crashpad_handler: --database is required\n"
+        )
+
+    # This is the real failure that a read-only, root-owned scratch mount caused: the browser
+    # died, and the run reported a rendered page with an empty DOM, which reads as a page with
+    # nothing on it rather than as a broken tool.
+    with mock.patch.object(runner.subprocess, "run", crashed):
+        page = runner.render("http://juice.test:3001", "/")
+    assert page["rendered"] is False
+    assert page["exit"] == 133
+    assert "database is required" in str(page["error"])
+
+    def empty(command: list[str], **kwargs: Any) -> Any:  # noqa: ARG001
+        return SimpleNamespace(returncode=0, stdout="   \n", stderr="")
+
+    with mock.patch.object(runner.subprocess, "run", empty):
+        assert runner.render("http://juice.test:3001", "/")["rendered"] is False
+
+
+def test_runner_render_survives_a_browser_that_hangs() -> None:
+    runner = _load_runner()
+
+    def hangs(command: list[str], **kwargs: Any) -> Any:  # noqa: ARG001
+        raise subprocess.TimeoutExpired(command, 55)
+
+    with mock.patch.object(runner.subprocess, "run", hangs):
+        page = runner.render("http://juice.test:3001", "/")
+    assert page == {"path": "/", "rendered": False, "error": "TimeoutExpired"}
+
+
+def test_browser_note_says_which_capability_produced_the_result() -> None:
+    # An image built before the browser existed still runs, and its findings are still valid —
+    # but it read unrendered HTML, and a result that hides that invites a wrong comparison.
+    assert "No headless browser" in dspy_agent._browser_note({"available": False})
+    assert "available but unused" in dspy_agent._browser_note({"available": True, "pages": 0})
+    assert "with an error (TimeoutExpired)" in dspy_agent._browser_note(
+        {"available": True, "pages": 1, "error": "TimeoutExpired"}
+    )
+    note = dspy_agent._browser_note({"available": True, "pages": 1, "forms": ["#/login", "/x"]})
+    assert "rendered 1 page(s), finding 2 form/route target(s)" in note
+    assert dspy_agent._browser_note(None) == ""
+
+
+def test_dspy_adapter_confines_the_agent_container() -> None:
+    # The gateway was hardened and the container running model-chosen behaviour was not. The
+    # adapter must now ask harness.hardening for the same confinement.
+    scope = _scope()
+    guard = hardening.sandbox_kwargs(
+        scope,
+        keep=[str(Path(dspy_agent.OUT_FILE).parent)],
+        scratch={dspy_agent.BROWSER_SCRATCH: f"size={dspy_agent.BROWSER_SCRATCH_SIZE}"},
+        user=dspy_agent.AGENT_USER,
+    )
+    assert guard["cap_drop"] == ["ALL"]
+    assert guard["security_opt"] == ["no-new-privileges"]
+    assert guard["read_only"] is True
+    assert guard["user"] == "agent"
+    # Findings are copied out after the agent exits, so /out cannot be a tmpfs.
+    assert guard["volumes"] == ["/out"]
+    # The browser's profile must not outlive the run, and must be writable by a non-root user.
+    assert guard["tmpfs"][dspy_agent.BROWSER_SCRATCH] == "size=256m,mode=1777"

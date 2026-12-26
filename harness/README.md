@@ -176,7 +176,29 @@ behind. It only touches containers and networks the runner made.
 | Rate and request cap | Gateway |
 | Window and hour caps | The runner kills the framework and its containers. The gateway also shuts itself at the same time |
 | Memory, CPU, processes | Docker limits on the sandbox |
+| Capabilities, privilege escalation, root filesystem | `harness/hardening.py`, applied by every adapter to its own container |
 | Model budget | Strix's own budget; or the gateway, for frameworks that call the model from inside their container (Cairn, DSPy) |
+
+### Container confinement
+
+`harness/hardening.py` is the one place that decides how an agent container is confined, so a
+new adapter inherits it instead of re-deciding it. Every capability is dropped (an adapter that
+needs one names it), `no-new-privileges` is set, and resource caps come from the scope. The
+DSPy agent additionally runs with a **read-only root filesystem** as a **non-root user**; Cairn
+keeps a writable root, because it is an external image running its own server and its writable
+paths are not ours to enumerate.
+
+Two details are load-bearing and were each found the hard way:
+
+- **Findings live on an anonymous volume, never a tmpfs.** The harness copies findings out
+  *after* the agent exits, and a tmpfs is gone by then — `docker cp` reports the file missing.
+- **Scratch mounts are mode 1777.** Docker mounts a tmpfs root-owned `0755`, so a container
+  that dropped to a non-root user cannot write its own scratch. That failure is silent: the
+  headless browser could not create a profile, died on a SIGTRAP, and the run still reported a
+  rendered page — with an empty DOM.
+
+What this does **not** do is decide what the container may reach. That is the internal network
+and the gateway's allowlist, and nothing in `hardening.py` can widen either.
 
 An entry in `domains` covers its subdomains. `exclude` wins over `domains`. Only the
 hosts given with `--target` can be reached during a run. Unknown settings in
@@ -230,6 +252,22 @@ empty message can't be parsed. On any model or parse failure it keeps the catalo
 rather than failing the run. The adapter refuses to start with a clear message if the image
 is missing. See [`../DSPY_ATTACKER.md`](../DSPY_ATTACKER.md) for the design and the proven
 counts (10 under a non-invasive scope, 17 under an active one).
+
+**Headless browser.** The image carries Chromium, and recon renders one page with it. A
+single-page app's real attack surface is the DOM after its scripts run: on this target the
+rendered home page gave 82 KB of DOM and eight client-side routes (`#/login`, `#/contact`,
+`./redirect?to=…`) that a plain `GET /` does not contain. The browser inherits the fence rather
+than being trusted to respect it — the agent's network is internal and the target's host name
+resolves to the gateway, so a browser request meets the same scope rules as any other. Verified:
+the page's own request to `/api/Challenges/?name=Score Board` was refused with *path excluded*,
+and its `cdnjs.cloudflare.com` fetch never reached the gateway at all, because that host does
+not resolve inside the fence.
+
+Two costs are worth knowing. A render is **8 gateway requests** (42 before images and fonts
+were switched off), charged against the agent's own request budget so its arithmetic is not a
+fiction, and a render is skipped when the budget cannot pay for it. And the image is 1.26 GB
+rather than 244 MB. An older image without the browser still runs, and the result says which
+of the two produced it.
 
 ## Add a framework
 
