@@ -1,8 +1,8 @@
-# Autonomous pentest benchmark — Strix · Cairn · DSPy
+# Autonomous pentest benchmark: Strix, Cairn, DSPy
 
 A fenced, reproducible benchmark that runs several autonomous penetration-testing
 frameworks against one shared target under identical limits, and scores them by the flaws
-the target itself confirms — not by what each agent claims.
+the target itself confirms, not by what each agent claims.
 
 <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-3b82f6?style=flat-square" alt="License"></a>
 
@@ -10,7 +10,7 @@ the target itself confirms — not by what each agent claims.
 > engine is kept intact and is the default framework under test; this fork adds a benchmark
 > harness around it so Strix, [Cairn](https://github.com/oritera/Cairn) and a DSPy-based
 > agent can be compared head to head. Credit and the Apache-2.0 notice for the engine stay
-> with the upstream project — see [Credit and licensing](#credit-and-licensing).
+> with the upstream project; see [Credit and licensing](#credit-and-licensing).
 
 ---
 
@@ -18,10 +18,10 @@ the target itself confirms — not by what each agent claims.
 
 The repository is two things that stay cleanly separated:
 
-- **The Strix engine** (`strix/`) — the upstream open-source AI pentesting agent, unchanged.
+- **The Strix engine** (`strix/`): the upstream open-source AI pentesting agent, unchanged.
   It is the default framework in the benchmark and is still usable on its own (see
   [The Strix engine](#the-strix-engine)).
-- **The benchmark harness** (`harness/`) — a thin layer that runs *any* supported framework
+- **The benchmark harness** (`harness/`): a thin layer that runs *any* supported framework
   against a local, deliberately-vulnerable target (OWASP Juice Shop) behind a network
   **fence**, under one **scope** (budget, time, request and resource caps), and writes one
   results table. It is what turns "Strix alone" into a level, multi-framework comparison.
@@ -35,7 +35,7 @@ outbound calls are to your chosen LLM.
 | Framework | What it is | Plugs in as | Licence | Where the code lives |
 |---|---|---|---|---|
 | **Strix** | The upstream AI pentest engine (this repo) | peer, built-in | Apache-2.0 | `strix/` |
-| **Cairn** | A separate autonomous pentest agent | peer, **external** | AGPL-3.0 | not vendored — fetched/built separately |
+| **Cairn** | A separate autonomous pentest agent | peer, **external** | AGPL-3.0 | not vendored, fetched/built separately |
 | **DSPy agent** | A small pentest agent authored on [DSPy](https://github.com/stanfordnlp/dspy) | peer, built-in | MIT | `containers/dspy-agent/` + `harness/frameworks/dspy_agent.py` |
 
 Cairn is **external on purpose**: its AGPL-3.0 code is never copied into this repository. The
@@ -54,10 +54,10 @@ A framework is one adapter class plus a declared manifest. Implement `harness.fr
 `Framework` lifecycle (`problems` / `start` / `poll` / `collect`), give it a `Manifest`
 (name, kind, licence, whether it is external, whether it is commercial-use-safe), and either
 list it in `_BUILTIN` or register it from another package through the
-`strix_harness.frameworks` entry-point group — built-ins win on a name clash, so a packaged
+`strix_harness.frameworks` entry-point group. Built-ins win on a name clash, so a packaged
 adapter can never shadow Strix or Cairn. A research-only (`commercial_ok=False`) framework
-stays off unless the operator passes `--allow-noncommercial`. The full design — manifests,
-the registry, the scoring seam and the licensing rules — is in
+stays off unless the operator passes `--allow-noncommercial`. The full design (manifests,
+the registry, the scoring seam and the licensing rules) is in
 [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ## Scoring: proven vs. unproven
@@ -72,7 +72,7 @@ truth from self-report:
   faked and the rule is identical for every framework. The benchmark scopes keep the target
   bound off the VM's public IP and hide that same challenge list from the attacker (the scorer
   reads it directly), and the table splits out the challenges solved by a plain page visit.
-- **Unproven suspicions** are each adapter's own count of claimed weaknesses — Strix from its
+- **Unproven suspicions** are each adapter's own count of claimed weaknesses: Strix from its
   SARIF, Cairn from its facts, the DSPy agent from what its module writes. Each adapter
   reports its own number; the benchmark does no per-framework parsing.
 
@@ -81,7 +81,7 @@ scoring rules are in [`BENCHMARK.md`](BENCHMARK.md#7-results).
 
 ## Quick start (the benchmark)
 
-Requires Linux with a Docker daemon you control (a real VM — the fence needs Docker's bridge
+Requires Linux with a Docker daemon you control (a real VM, because the fence needs Docker's bridge
 networking), Python 3.12+, [uv](https://docs.astral.sh/uv/), and an OpenRouter key with a
 little credit. [`BENCHMARK.md`](BENCHMARK.md) is the full, copy-pasteable walkthrough; in
 short:
@@ -133,12 +133,12 @@ the managed `strix cloud` platform and supported models, see the upstream docume
 
 ## Documentation
 
-- [`BENCHMARK.md`](BENCHMARK.md) — end-to-end benchmark quickstart, configuration and scoring.
-- [`ARCHITECTURE.md`](ARCHITECTURE.md) — the adapter registry, manifests, scoring seam,
+- [`BENCHMARK.md`](BENCHMARK.md): end-to-end benchmark quickstart, configuration and scoring.
+- [`ARCHITECTURE.md`](ARCHITECTURE.md): the adapter registry, manifests, scoring seam,
   optimizer seam and licensing design, plus how to add a framework.
-- [`harness/README.md`](harness/README.md) — the guarded runner and the fence internals.
-- [`AGENTS.md`](AGENTS.md) — using and contributing to the Strix engine from a coding agent.
-- [docs.strix.ai](https://docs.strix.ai) — the upstream Strix documentation.
+- [`harness/README.md`](harness/README.md): the guarded runner and the fence internals.
+- [`AGENTS.md`](AGENTS.md): using and contributing to the Strix engine from a coding agent.
+- [docs.strix.ai](https://docs.strix.ai): the upstream Strix documentation.
 
 ## Credit and licensing
 
@@ -147,15 +147,15 @@ Strix engine remains the work of its authors, used here under the **Apache Licen
 [`LICENSE`](LICENSE)). The benchmark harness added by this fork is released under the same
 Apache-2.0 licence.
 
-- **Strix** — Apache-2.0 (upstream `usestrix/strix`).
-- **Cairn** — AGPL-3.0, external; its source is never vendored here, only shelled out to.
-- **DSPy agent** — MIT (built on [DSPy](https://github.com/stanfordnlp/dspy)).
+- **Strix**: Apache-2.0 (upstream `usestrix/strix`).
+- **Cairn**: AGPL-3.0, external; its source is never vendored here, only shelled out to.
+- **DSPy agent**: MIT (built on [DSPy](https://github.com/stanfordnlp/dspy)).
 
 The Strix engine builds on the open-source work of
 [LiteLLM](https://github.com/BerriAI/litellm), [Caido](https://github.com/caido/caido),
 [Nuclei](https://github.com/projectdiscovery/nuclei),
 [Playwright](https://github.com/microsoft/playwright) and
-[Bubble Tea](https://github.com/charmbracelet/bubbletea) — thanks to their maintainers.
+[Bubble Tea](https://github.com/charmbracelet/bubbletea). Thanks to their maintainers.
 
 > [!WARNING]
 > **Authorized use only.** This benchmark actively attacks the target you point it at. The

@@ -1,6 +1,6 @@
 # Guarded pentest runner
 
-Runs a pen-testing framework — Strix, Cairn or a DSPy agent — against an approved
+Runs a pen-testing framework (Strix, Cairn or a DSPy agent) against an approved
 target, with the limits enforced outside the model. Which framework runs is resolved
 through a small registry, so more can be added without touching the core (see
 [Add a framework](#add-a-framework)). The top-level [../README.md](../README.md) is the
@@ -17,6 +17,7 @@ in Docker Desktop. Clone into the Linux file system (`~`), not `/mnt/c`.
 ```bash
 git clone https://github.com/Arifuzzamanjoy/strix.git
 cd strix
+git checkout bench/dspy-attacker-memory   # the default branch has no DSPy agent yet
 bash setup.sh            # asks for the OpenRouter key
 uv run --no-sync python -m harness verify-fence
 ```
@@ -42,15 +43,14 @@ The host needs:
   runner creates networks and containers on it.
 - Docker's normal bridge networking with iptables. That is what blocks the sandbox.
 - 10 GB of free disk for Strix, or about 45 GB with Cairn. The DSPy agent's image adds
-  only ~0.25 GB.
+  about 1.5 GB.
 
 That usually means a full VM, not a container. Most rented instances are containers:
 there Docker is missing, or only a socket from the provider's host is passed in.
 `setup.sh` tries to create an isolated network and stops if it cannot. Do not work
 around that check. Without the fence, nothing keeps the agent off other systems.
 
-- **Vast.ai:** pick an offer that gives a VM or Docker with root access, as your
-  p2p-GPU toolkit expects. Clone this repository there and run `bash setup.sh`, then
+- **Vast.ai:** pick an offer that gives a VM or Docker with root access. Clone this repository there and run `bash setup.sh`, then
   `verify-fence`.
 - **RunPod:** standard pods are containers without Docker, so the fence cannot be
   built there.
@@ -140,7 +140,7 @@ So the numbers are fair to compare:
   image and caps into `rows.jsonl`, and `RESULTS.md` shows the mode and image next to each
   cell, so the uniformity is auditable from the results alone.
 - **Repeats, not a single run.** Set `repeats` above 1 and `RESULTS.md` averages the repeats
-  of each framework×model cell and shows the min–max range, so one lucky or unlucky run is
+  of each framework×model cell and shows the min-max range, so one lucky or unlucky run is
   not read as a score. The per-run detail stays in `rows.jsonl`.
 - **The target is not open to the world.** The benchmark Juice Shop binds to the bridge
   gateway, not `0.0.0.0`, so it is reachable by the host scorer and the fenced attacker but
@@ -188,14 +188,14 @@ DSPy agent additionally runs with a **read-only root filesystem** as a **non-roo
 keeps a writable root, because it is an external image running its own server and its writable
 paths are not ours to enumerate.
 
-Two details are load-bearing and were each found the hard way:
+Two details matter:
 
 - **Findings live on an anonymous volume, never a tmpfs.** The harness copies findings out
-  *after* the agent exits, and a tmpfs is gone by then — `docker cp` reports the file missing.
+  *after* the agent exits, and a tmpfs is gone by then, so `docker cp` reports the file missing.
 - **Scratch mounts are mode 1777.** Docker mounts a tmpfs root-owned `0755`, so a container
   that dropped to a non-root user cannot write its own scratch. That failure is silent: the
   headless browser could not create a profile, died on a SIGTRAP, and the run still reported a
-  rendered page — with an empty DOM.
+  rendered page with an empty DOM.
 
 What this does **not** do is decide what the container may reach. That is the internal network
 and the gateway's allowlist, and nothing in `hardening.py` can widen either.
@@ -257,15 +257,15 @@ counts (10 under a non-invasive scope, 17 under an active one).
 real attack surface is the DOM after its scripts run: on this target the rendered home page gave
 82 KB of DOM and eight client-side routes (`#/login`, `#/contact`, `./redirect?to=…`) that a
 plain `GET /` does not contain. Recon renders one page with it, and in `--reason react` the
-agent also gets the browser as two tools of its own — `browse(path)` and
-`interact(path, selector, text)` — next to `http_get`/`http_post`, so it can reach client-side
+agent also gets the browser as two tools of its own, `browse(path)` and
+`interact(path, selector, text)`, next to `http_get`/`http_post`, so it can reach client-side
 flaws itself. A cross-site scripting payload only proves itself when a script *runs*, and the
 signal is a JavaScript dialog: every visit installs a handler, so a reflected payload (a lead)
-and an executed one (`alert` fired — proof) are different results, and the executed one is
+and an executed one (`alert` fired, which is proof) are different results, and the executed one is
 scored as an attack like any other. The driver, `containers/dspy-agent/browse.py`, runs as a
 subprocess because Playwright's sync API will not start inside the model's event loop.
 
-The browser inherits the fence rather than being trusted to respect it — the agent's network is
+The browser inherits the fence rather than being trusted to respect it: the agent's network is
 internal and the target's host name resolves to the gateway, so a browser request meets the same
 scope rules as any other. Verified: the page's own request to `/api/Challenges/?name=Score Board`
 was refused with *path excluded*, and its `cdnjs.cloudflare.com` fetch never reached the gateway
@@ -287,7 +287,7 @@ A framework is one adapter class plus a declared manifest.
    Cairn and DSPy do); attach the container to `run.fence.network` and label it the way the
    Cairn adapter does. Its `collect` returns an `Outcome`, including its own `leads` count of
    claimed weaknesses (the benchmark reads that, not per-framework parsing).
-2. Give it a `manifest = Manifest(...)` — `name`, `kind` (`peer` / `optimizer` / `provider`),
+2. Give it a `manifest = Manifest(...)` with `name`, `kind` (`peer` / `optimizer` / `provider`),
    `license`, `external` (True when code or an image is installed separately and never
    vendored, like Cairn), `commercial_ok` and `homepage`.
 3. Register it: list the class in `_BUILTIN` in `harness/frameworks/__init__.py`, or, from a
@@ -296,8 +296,8 @@ A framework is one adapter class plus a declared manifest.
    Cairn or DSPy). A `commercial_ok=False` framework stays off unless the operator passes
    `--allow-noncommercial`.
 
-The full design — manifests, the registry, the framework-neutral scoring seam and the
-licensing rules — is in [../ARCHITECTURE.md](../ARCHITECTURE.md).
+The full design (manifests, the registry, the framework-neutral scoring seam and the
+licensing rules) is in [../ARCHITECTURE.md](../ARCHITECTURE.md).
 
 ### Optimizer seam
 
@@ -320,7 +320,7 @@ what the target did with it, so across runs that is a labelled dataset. It mines
 into `(method, path)` signatures with a landed rate, groups them into flaw families, and
 splits the families into train and held out. The train side becomes the demos the agent is
 seeded with (`--demos`), the held-out families are the part of the target it is handed no
-answers for (`--holdout ftp-backup`, repeatable) — without that split, demos drawn from a
+answers for (`--holdout ftp-backup`, repeatable). Without that split, demos drawn from a
 target's own proven payloads are simply the fastest way to overfit it, so `--demos` refuses to
 run without a `--holdout` (`--holdout none` asks for no holdout on purpose). Per-family scores
 also feed `pareto_frontier`, so a strategy that uniquely cracks one family is not averaged
@@ -328,13 +328,13 @@ away. Runs whose model step failed are marked invalid and kept out of a candidat
 since they measured the fallback catalog rather than the instruction.
 
 **Freeze the dataset for a comparison.** The logs grow with every trial, so mining on demand
-gives each arm a different trainset — 38 runs at one arm, 41 by the next. `--demos-file PATH`
+gives each arm a different trainset (38 runs at one arm, 41 by the next). `--demos-file PATH`
 writes the mined dataset once and reuses it byte for byte afterwards, and the report states
 which dataset produced it.
 
 **Wasted requests are scored next to proven.** Each trial reports how many of its requests went
 to payloads the frozen dataset records as never having landed. On a target where proven barely
-moves (3 against 4), that number moved 4-of-8 to 0-of-8 — it is the sensitive half of the
+moves (3 against 4), that number moved from 4 of 8 to 0 of 8. It is the more sensitive half of the
 measurement, so the report carries it per trial and per variant.
 
 ```bash

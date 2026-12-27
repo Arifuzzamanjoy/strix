@@ -12,7 +12,7 @@ OpenRouter.
 ## 1. Prerequisites
 
 - **OS:** Linux with a Docker daemon you control as root (v28+). A real VM, not a
-  container — the fence needs Docker's bridge networking with iptables. See the
+  container: the fence needs Docker's bridge networking with iptables. See the
   "Rented hosts" section of `harness/README.md`.
 - **Docker** running, plus the ability to pull images.
 - **Python 3.12+** and **[uv](https://docs.astral.sh/uv/)** on `PATH`.
@@ -20,7 +20,7 @@ OpenRouter.
   Cairn's official worker image is ~7 GB (≈35 GB while unpacking); the **slim worker
   image** below is ~0.5 GB and enough for the benchmark.
 - An **OpenRouter API key** with a little credit (the two cheap default models cost a
-  few cents per Cairn run; Strix runs cost more — see the cost note at the end).
+  few cents per Cairn run; Strix runs cost more, see the cost note at the end).
 
 ### Docker Desktop and WSL2
 
@@ -28,15 +28,15 @@ The defaults assume a plain Linux Docker daemon, where `host.docker.internal` an
 published target both sit on the bridge gateway `172.17.0.1`. Docker Desktop (including
 WSL2) differs in two ways that otherwise stop the benchmark:
 
-- It **cannot publish on the bridge gateway** — `make juice-shop` fails with
+- It **cannot publish on the bridge gateway**: `make juice-shop` fails with
   `/forwards/expose returned unexpected status: 500`, and there is no `docker0` in the
   distro. It resolves `host-gateway` to its own address instead (an IPv6 ULA such as
   `fdc4:f303:9324::254`).
 - A **loopback-published port is reachable from containers** through
   `host.docker.internal` there, which it is not on a plain Linux daemon.
 
-So on Docker Desktop, publish the target on loopback and point the scorer at it — both are
-config, no code change:
+So on Docker Desktop, publish the target on loopback and point the scorer at it. Both are
+config, with no code change:
 
 ```json
 { "juice_bind": "127.0.0.1", "juice_host": "127.0.0.1", "juice_port": 3011 }
@@ -53,9 +53,8 @@ refuses the run rather than scoring whatever else answers there (see §7).
 ```bash
 git clone https://github.com/Arifuzzamanjoy/strix.git
 cd strix
-# The benchmark harness lives on its own branch until it is merged into the default branch;
-# a plain clone of the default branch does not include it. Check the branch out first:
-git checkout bench/fair-scoring-dec26
+# The default branch has an earlier harness without the DSPy agent, so check this branch out:
+git checkout bench/dspy-attacker-memory
 uv sync                       # install Python deps
 ```
 
@@ -73,7 +72,7 @@ printed or committed.
 
 ## 4. Build the target and the framework images
 
-Start the local target (deliberately vulnerable — run only on a trusted, non-exposed host):
+Start the local target (deliberately vulnerable, so run it only on a trusted, non-exposed host):
 
 ```bash
 make juice-shop               # or: bash scripts/juice-shop.sh
@@ -105,8 +104,8 @@ prebuilt image on the fence, like Cairn's worker. Build it once before running a
 make dspy-image               # docker build -t strix-dspy-agent -f containers/dspy-agent.Dockerfile containers/
 ```
 
-The image is ~0.25 GB (Python, DSPy and `requests`). Strix needs no image step — it runs from
-this repo — and the `dspy` adapter refuses to start with a clear message if its image is absent.
+The image is ~1.5 GB (Python, DSPy, `requests` and a headless Chromium). Strix needs no image step,
+because it runs from this repo, and the `dspy` adapter refuses to start with a clear message if its image is absent.
 
 Confirm the fence holds before any real run:
 
@@ -144,7 +143,7 @@ cp scope-bench.example.json scope-bench.json
 `lab_upstreams`.
 
 To run just DSPy (after building its image in §4), point `bench.json` at it with a chat
-model — DSPy's model calls go through the gateway's LLM route and it forces Chat Completions,
+model. DSPy's model calls go through the gateway's LLM route and it forces Chat Completions,
 so a reasoning model that returns an empty message can't be parsed (§7):
 
 ```json
@@ -185,9 +184,9 @@ dirs and any path the worker names in its findings, e.g. a report it left under 
 
 The benchmark itself writes `pentest_runs/benchmark-<timestamp>/`:
 
-- `RESULTS.md` — a client-readable table (columns below).
-- `results.csv` and `results.json` — the same summary table for your own analysis (spreadsheet or code).
-- `rows.jsonl` — one raw machine-readable record per run (all metrics and the solved challenge names, not just the summary).
+- `RESULTS.md`: a readable table (columns below).
+- `results.csv` and `results.json`: the same summary table for your own analysis (spreadsheet or code).
+- `rows.jsonl`: one raw machine-readable record per run (all metrics and the solved challenge names, not just the summary).
 
 The table columns are: **Framework**, **Model**, **Runs**, **Proven (mean)**,
 **Proven (range)**, **Of which page-visit (mean)**, **Unproven (mean)**,
@@ -199,22 +198,22 @@ averaged over the cell's repeats: for Strix, SARIF items not marked "ruled out /
 for Cairn, the findings it enumerates in its facts (it tends to record one summary fact
 listing "(1) … (N)", so the count follows that, not the number of facts); for DSPy, the
 number of weaknesses its module writes (or, if the model's reply can't be parsed, one note
-per reachable path — see "DSPy specifics" below). Each adapter counts its own suspicions
+per reachable path; see "DSPy specifics" below). Each adapter counts its own suspicions
 into `result.json`; the benchmark no longer parses any framework's output itself. The
-detailed findings live in each run's report — for Cairn, in the write-up copied to
+detailed findings live in each run's report; for Cairn, in the write-up copied to
 `cairn-container/`.
 
 **Proven (mean)** is filled by the target itself, not by hand, when `fresh_target` is on.
 Juice Shop tracks which of its built-in challenges have been solved and serves that
 record at `GET /api/Challenges`. It ships 107 in `v17.1.0` but **enables only 91 of them in a
-container** — it turns 16 off when it detects Docker (Reflected XSS, CSP Bypass, Arbitrary File
+container**. It turns 16 off when it detects Docker (Reflected XSS, CSP Bypass, Arbitrary File
 Write and others) and reports that as `disabledEnv`, while still listing them. 91 is therefore
 the reachable ceiling, and the reset prints it (`fresh target: 0 solved (91 of 107 challenges
 solvable here)`) so the proven counts are not read against a total no agent could reach. An
 agent that goes after a disabled challenge spends its budget on something the target will never
 mark solved, which is worth knowing when comparing how frameworks spend.
 Before each cell the harness replaces the target with a
-brand-new Juice Shop container (so nothing is solved to begin with — it prints
+brand-new Juice Shop container (so nothing is solved to begin with, and it prints
 `fresh target: 0 solved`), runs the framework, then diffs the challenge record and counts the
 ones that flipped to solved **during that run**. The app sets those flags itself when a real
 attack lands, so the count can't be faked and the same rule applies to every framework and
@@ -225,9 +224,9 @@ person can still audit exactly which flaws were proven.
 
 So the comparison is fair:
 
-- **Repeats are averaged.** A single run is noisy — the same framework/model can prove a
-  different number of challenges from one run to the next — so raise `repeats` and the table
-  shows the mean with its min–max **range** instead of reading one run as a verdict. With
+- **Repeats are averaged.** A single run is noisy: the same framework/model can prove a
+  different number of challenges from one run to the next. So raise `repeats` and the table
+  shows the mean with its min-max **range** instead of reading one run as a verdict. With
   `fresh_target` off, the proven columns are left blank for manual review (check each
   suspicion against `GET /api/Challenges` yourself).
 - **The same caps for every cell.** The whole grid shares one scope, so every framework runs
@@ -240,14 +239,14 @@ So the comparison is fair:
   nothing when the host port is already held (Docker Desktop/WSL keeps a forward alive after
   its container is gone). The fresh container is then unreachable while a stale listener
   answers in its place, so the scorer and the fenced agent both read a Juice Shop that is
-  never reset — which reads as a healthy run with an oddly non-empty baseline, and silently
+  never reset. That reads as a healthy run with an oddly non-empty baseline, and silently
   under-counts, because an agent cannot "newly solve" what already shows solved. The reset
   now checks the port binding really exists and refuses the run otherwise, naming the port to
   free; it is a separate check from the 0-solved baseline, because a stale target that happens
   to show nothing solved would pass the baseline check and still be the wrong container.
 - **The attacker can't read the answer key.** The benchmark scopes exclude `/api/Challenges`,
-  so a framework can't read the app's own list of intended challenges — the list the scorer
-  diffs to count proven flaws; the scorer reads it directly, off the fenced gateway.
+  so a framework can't read the app's own list of intended challenges. The scorer reads it directly, off the
+  fenced gateway, and diffs it to count proven flaws.
 
 Resetting a fresh target per cell also means the `make juice-shop` container is recreated by
 the benchmark, so you don't need to restart it between runs.
@@ -256,12 +255,12 @@ the benchmark, so you don't need to restart it between runs.
 gateway, then a curated catalog of exploit requests that actually land (so the target marks
 its own challenges solved), then a DSPy module that names further weaknesses and proposes
 extra requests, which are sanitized and executed. Its **Proven flaws** come from the same
-auto-check as every framework — the target's own challenge record — so the catalog's hits
+auto-check as every framework (the target's own challenge record), so the catalog's hits
 (SQL-injection reads, exposed metrics, backup files, and under an active scope the login and
 registration attacks) show up no differently from Strix or Cairn. The catalog is
 deterministic, so the proven count no longer depends on the model: a mock run (no model call,
 no spend) already proves the whole catalog, and the model only adds to it. The full attack
-suite needs an **active** scope — the state-changing `POST` attacks are skipped under a
+suite needs an **active** scope: the state-changing `POST` attacks are skipped under a
 non-invasive scope, which the gateway would refuse anyway (use `scope-bench-active.example.json`).
 Because its model calls go through the gateway's LLM route, use a **chat** model: DSPy forces
 Chat Completions, and a reasoning model that returns an empty message can't be parsed. On any
@@ -272,15 +271,15 @@ See [`DSPY_ATTACKER.md`](DSPY_ATTACKER.md) for the full write-up.
 
 ## Cost note
 
-Spend depends entirely on the models. The default DeepSeek/Qwen models cost ~$0.006–0.01
-per Cairn run and ~$0.05–0.15 per Strix run (Strix does more, and runs a small DeepSeek
-approval judge on top). DSPy is the cheapest — it makes only a couple of small model calls
-per run, well under a cent on `gpt-4o-mini`. Expensive models (e.g. GLM-5.3) cost much more
+Spend depends entirely on the models. The default DeepSeek/Qwen models cost ~$0.006-0.01
+per Cairn run and ~$0.05-0.15 per Strix run (Strix does more, and runs a small DeepSeek
+approval judge on top). DSPy is the cheapest: a grid cell makes only a couple of small model calls,
+well under a cent on `gpt-4o-mini`. Expensive models (e.g. GLM-5.3) cost much more
 and can hit the per-run budget cap. Keep `budget_usd` conservative and watch `RESULTS.md`.
 
 **Why a cheap cell can report `$0.0000`.** Per-run cost is a delta of OpenRouter's key usage
 meter taken around the run, and that meter lags the calls behind it by longer than a short run
-takes. A cell whose model spend is a fraction of a cent — DSPy makes one small call — can
+takes. A cell whose model spend is a fraction of a cent (DSPy makes one small call) can
 therefore read as exactly `$0.0000` while the money was really spent; the cost usually lands a
 few seconds later and shows up in the grid total or the next cell instead. So read the
 **grid total** as the spend figure, not a single cheap row, and keep `margin_usd` set: the
@@ -295,7 +294,7 @@ it is known immediately rather than after the meter catches up, so `rows.jsonl` 
 
 DSPy's own completion cache is turned off in the agent, which matters for repeats: it caches to
 disk by default (30 GB under `~/.dspy_cache`) and its cache key ignores `api_base`, so a second
-run of a cell would otherwise be served the first run's completion — no model call, no spend, an
+run of a cell would otherwise be served the first run's completion: no model call, no spend, an
 identical answer, and `repeats` averaging one sample while appearing to average several.
 
 A `$0.0000` row is worth a second look all the same, because a *failed* model stage also

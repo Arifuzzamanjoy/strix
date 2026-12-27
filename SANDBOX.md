@@ -22,24 +22,24 @@ carries.
 
 ## 2. The hole
 
-The containers that run **agent** code — Cairn's worker, the DSPy agent — got the scope's
+The containers that run **agent** code (Cairn's worker, the DSPy agent) got the scope's
 memory, CPU and pid caps and nothing else. No dropped capabilities, no `no-new-privileges`, a
 writable root filesystem, root inside.
 
 That is backwards. The gateway runs code from this repo and holds the key. The agent container
 runs whatever a model decided to do next, which is the one part of the system whose behaviour
-nobody can enumerate in advance. Docker's default capability set — `CHOWN`, `SETUID`,
-`NET_RAW`, `MKNOD` and the rest — was being handed to it for no reason: this agent speaks HTTP.
+nobody can enumerate in advance. Docker's default capability set (`CHOWN`, `SETUID`,
+`NET_RAW`, `MKNOD` and the rest) was being handed to it for no reason: this agent speaks HTTP.
 
 ## 3. What the state of the art says
 
-Searched on arXiv and GitHub. The honest summary is that the strongest isolation available in
-2026 is a different *kernel*, not a better-configured container — and that this host cannot
+The strongest isolation available in
+2026 is a different *kernel*, not a better-configured container, and that this host cannot
 offer one without a change outside this repo.
 
 **Isolation strength.** [*AI Code Sandboxes: A Comparative Security Study*
 (arXiv:2606.08433)](https://arxiv.org/pdf/2606.08433) ranks microVMs above gVisor for
-class-level isolation strength, while giving gVisor the stronger upstream fuzzing posture — so
+class-level isolation strength, while giving gVisor the stronger upstream fuzzing posture, so
 the two trade off rather than order cleanly. It also documents the operational trap: a
 self-hosted e2b deployment pinned to Firecracker v1.14.1 left an escape-class CVE unpatched for
 at least 44 days. An isolation technology you do not patch is not isolation.
@@ -64,8 +64,7 @@ covers the same ground from the image side. None of this is novel; all of it was
 the containers that most needed it.
 
 **What leading pentest agents ship inside the sandbox.** Converging on the same toolset:
-[pwnagent](https://github.com/punitdarji/pwnagent) ships a Kali-based image with an intercepting
-proxy and a headless Chromium; [ctf-agent](https://github.com/dctxv/ctf-agent) pairs an
+[ctf-agent](https://github.com/dctxv/ctf-agent) pairs an
 orchestrator with a Kali container holding nmap, sqlmap, ffuf, nuclei and dirsearch plus
 Playwright and Chromium, and applies its scope checks to browser URLs as well as to HTTP;
 [PentestAgent](https://github.com/GH05TCREW/pentestagent) ships a base and a Kali image and a
@@ -103,9 +102,8 @@ Checked, not assumed. Docker 29.1.3, cgroup v2, `SecurityOptions`
 **Not done, deliberately.** Installing gVisor or Kata, or turning on `userns-remap`, each means
 editing `/etc/docker/daemon.json` and restarting the Docker daemon. That kills every running
 container on this machine, including other people's work, and is not reversible inside a run.
-Both are the right next step for a host dedicated to this harness, and neither is mine to do
-unasked. The comparative study's own warning applies if they are adopted: pin a version and
-then actually patch it, or the stronger boundary becomes a worse one.
+Both are the right next step for a host dedicated to this harness. If they are adopted, keep
+them patched, or the stronger boundary becomes a worse one.
 
 ## 5. What was implemented
 
@@ -118,7 +116,7 @@ Sandbox: caps dropped=ALL added=none no-new-privileges=True read-only-root=True
 user=agent mem=1536m pids=512
 ```
 
-Two details are load-bearing, and each was found by it breaking:
+Two details matter:
 
 - **`keep` paths become anonymous volumes, never tmpfs.** The harness copies findings out
   *after* the agent exits, and a tmpfs is gone by then. Verified both ways on this host:
@@ -126,7 +124,7 @@ Two details are load-bearing, and each was found by it breaking:
   from an anonymous volume. Volumes are removed with the container (`remove(v=True)`), so
   nothing is left behind.
 - **`scratch` paths are mounted mode 1777.** Docker mounts a tmpfs root-owned `0755`. A
-  container that has dropped to a non-root user therefore cannot write its own scratch — and
+  container that has dropped to a non-root user therefore cannot write its own scratch, and
   the failure is silent and expensive: Chromium could not create a profile directory, spawned
   its crash handler with no database path, died on a SIGTRAP, and the run reported a *rendered
   page* with an empty DOM. The browser now reports its exit code and the browser's own last
@@ -140,12 +138,12 @@ enumerate would be worse than saying so.
 
 Two things use the browser. Before the model runs, Chromium renders one recon page: on this
 target that is 82 KB of DOM and eight client-side routes (`#/login`, `#/contact`,
-`./redirect?to=…`) that `GET /` does not contain — the gap a browser exists to close. Then the
+`./redirect?to=…`) that `GET /` does not contain, the gap a browser exists to close. Then the
 ReAct agent gets the browser as two tools of its own, `browse(path)` and
 `interact(path, selector, text)`, alongside `http_get`/`http_post`. They are how it reaches the
 challenges `requests` cannot: a client-side flaw only proves itself when a script *runs*, and
 the signal for that is a JavaScript dialog. Every visit installs a dialog handler, so a
-reflected payload (a lead) and an executed one (`alert` fired — proof) are different results,
+reflected payload (a lead) and an executed one (`alert` fired, which is proof) are different results,
 and the executed one is recorded as an XSS attack and scored like any other.
 
 The driver is `containers/dspy-agent/browse.py`, run as a subprocess rather than in process:
@@ -164,7 +162,7 @@ Four things the implementation had to get right:
 
 1. **Requests.** A full render cost ~42 gateway requests. Images, fonts and autoplay are off,
    which brought it to 8. A browser call is charged 8 against the agent's own request budget and
-   is refused when the budget cannot pay — without that the browser silently spends budget the
+   is refused when the budget cannot pay; without that the browser silently spends budget the
    agent's arithmetic cannot see.
 2. **Time.** `--virtual-time-budget` hangs: virtual time only advances while the renderer is
    idle, and this target polls, so the browser was still running after 250 seconds. The driver
@@ -172,27 +170,25 @@ Four things the implementation had to get right:
    seconds direct, under a minute through the fence's 2 requests/second.
 3. **A writable temp dir.** The root filesystem is read-only and the only writable mount is the
    agent's home. Playwright's Node driver writes its artifacts to `/tmp`, which is read-only, so
-   the driver points `TMPDIR` at a directory under `$HOME` — one tmpfs covers both the browser
+   the driver points `TMPDIR` at a directory under `$HOME`, so one tmpfs covers both the browser
    profile and the driver's scratch, and "only `$HOME` is writable" stays true.
 4. **Size.** The image went from 244 MB to 1.5 GB. Chromium comes from Debian rather than
    Playwright's own download, so there is one browser build and apt's security updates apply;
    only Playwright's Python package is installed, never its bundled browser.
 
-## 7. Alignment with the standing requirements
+## 7. Effect on the rest of the harness
 
 - **Swappable frameworks.** Confinement moved *into* the harness, not into an adapter, so a new
-  framework gets it by calling one function — the same direction as the manifest and registry
+  framework gets it by calling one function, the same direction as the manifest and registry
   seams in `ARCHITECTURE.md` §2.1.
 - **Scope and external footprint.** Unchanged and now wider in coverage: the browser's requests
   pass the same gateway checks, and the request cap accounts for them.
 - **Key outside the sandbox.** Unchanged. The gateway still holds the key; the browser has no
   access to the LLM route beyond what the agent already had.
-- **Per-run cap.** Unchanged, and the browser is bounded by it twice over — the gateway's cap
+- **Per-run cap.** Unchanged, and the browser is bounded by it twice over: the gateway's cap
   and the agent's own budget.
 - **OpenRouter models, license gate.** Untouched.
 
-**Assumptions, where the requirements are silent.** Nothing on record says whether a 1.5 GB
-image is acceptable; it is a ~6× jump for one capability, and the browser is easy to remove if
-the answer is no. Nothing says whether the daemon may be reconfigured for gVisor or
-`userns-remap`, so neither was done. And the read-only root is applied only to the image this
-repo builds and can test, not to external ones.
+**Trade-offs.** The browser makes the image about 6x larger and is easy to remove if that is too
+much. The read-only root applies only to the image this repo builds and can test, not to external
+ones.
