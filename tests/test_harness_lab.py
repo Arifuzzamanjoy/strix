@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import json
+import time
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from harness import lab
-from harness.lab import Challenge, JuiceShop, LabError
+from harness.lab import Challenge, JuiceShop, LabError, LandedBoard
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def test_solved_in_filters_and_keys() -> None:
@@ -213,3 +218,57 @@ def test_enablement_counts_only_challenges_the_target_will_enable() -> None:
 
 def test_enablement_of_an_empty_record() -> None:
     assert lab.enablement([]) == (0, 0)
+
+
+def _write_run(runs_dir: Path, name: str, attacks: list[dict[str, Any]]) -> Path:
+    run = runs_dir / name
+    run.mkdir(parents=True)
+    (run / "dspy-findings.json").write_text(json.dumps({"attacks": attacks}), encoding="utf-8")
+    return run
+
+
+def test_landed_board_scores_distinct_landed_attacks(tmp_path: Path) -> None:
+    board = LandedBoard(tmp_path)
+    before = board.reset()
+    assert before == []  # nothing is solved until a run happens
+    time.sleep(0.01)
+    _write_run(
+        tmp_path,
+        "20260101-000000-dspy-aaaa",
+        [
+            {"method": "GET", "path": "/vulnerabilities/sqli/?id=1", "status": 200},
+            {"method": "get", "path": "/vulnerabilities/sqli/?id=1", "status": 200},  # dup -> one
+            {"method": "POST", "path": "/login.php", "status": 302},  # a redirect still lands
+            {"method": "GET", "path": "/nope", "status": 404},  # not landed
+            {"method": "GET", "path": "no-slash", "status": 200},  # ignored
+            "junk",  # ignored
+        ],
+    )
+    keys = sorted(c.key for c in board.solved())
+    assert keys == ["GET /vulnerabilities/sqli/?id=1", "POST /login.php"]
+
+
+def test_landed_board_only_counts_the_run_after_reset(tmp_path: Path) -> None:
+    # A stale run already on disk must not be mistaken for this trial's result.
+    _write_run(
+        tmp_path, "20250101-000000-dspy-old", [{"method": "GET", "path": "/old", "status": 200}]
+    )
+    board = LandedBoard(tmp_path)
+    time.sleep(0.01)
+    board.reset()
+    time.sleep(0.01)
+    _write_run(
+        tmp_path, "20260101-000000-dspy-new", [{"method": "GET", "path": "/new", "status": 200}]
+    )
+    assert sorted(c.key for c in board.solved()) == ["GET /new"]
+
+
+def test_landed_board_is_empty_when_no_run_or_bad_file(tmp_path: Path) -> None:
+    board = LandedBoard(tmp_path)
+    board.reset()
+    assert board.solved() == []  # no run written yet
+    time.sleep(0.01)
+    run = tmp_path / "20260101-000000-dspy-bad"
+    run.mkdir()
+    (run / "dspy-findings.json").write_text("{not json", encoding="utf-8")
+    assert board.solved() == []  # a malformed findings file is not a crash

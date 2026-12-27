@@ -41,7 +41,7 @@ from harness import traces
 from harness.__main__ import RUNS_DIR, key_spent, model_settings, say
 from harness.bench import newest_run, parse_run
 from harness.frameworks.dspy_agent import SAVED as DSPY_FINDINGS
-from harness.lab import Challenge, JuiceShop, LabError, newly_solved
+from harness.lab import Challenge, JuiceShop, LabError, LandedBoard, Scoreboard, newly_solved
 from harness.optimize import (
     Feedback,
     Optimizer,
@@ -52,6 +52,7 @@ from harness.optimize import (
     dspy_proposer,
     optimize,
 )
+from harness.scope import ScopeError
 
 
 if TYPE_CHECKING:
@@ -262,7 +263,7 @@ class Tuner:
     target: str
     model: str
     mock: bool
-    lab: JuiceShop
+    lab: Scoreboard  # JuiceShop (challenge record) or LandedBoard (off-target training oracle)
     stop_at: float  # absolute spend ceiling (0 when mock / not budget-bound)
     scope_cap: float
     key: str
@@ -449,17 +450,39 @@ def render_report(
     return "\n".join(lines) + "\n"
 
 
-def build_optimizer(args: argparse.Namespace, refinements: list[str]) -> Optimizer:
+def build_optimizer(args: argparse.Namespace, refinements: list[str], base: str) -> Optimizer:
     """The optimizer to drive. TextualOptimizer is the default; reflective is the feedback-
-    driven path that reads what each run missed (and, live, the model's own reflection)."""
+    driven path that reads what each run missed (and, live, the model's own reflection).
+
+    ``base`` is the starting instruction both optimizers refine from — ``DEFAULT_BASE`` normally,
+    or the contents of ``--instruction-file`` (e.g. an instruction trained on an off-target app,
+    to measure on the held-out one).
+    """
     if args.optimizer == "reflective":
         return ReflectiveOptimizer(
-            DEFAULT_BASE,
+            base,
             max_variants=len(refinements),
             cost_penalty=args.cost_penalty,
             proposer=dspy_proposer,
         )
-    return TextualOptimizer(DEFAULT_BASE, refinements, cost_penalty=args.cost_penalty)
+    return TextualOptimizer(base, refinements, cost_penalty=args.cost_penalty)
+
+
+def base_instruction(path: Path | None) -> str:
+    """The starting instruction: ``--instruction-file`` when given, else the built-in default.
+
+    This is how an instruction trained on an off-target app is carried to the held-out target:
+    the training run writes it with ``--save-instruction``, and the scoring run reads it here.
+    """
+    if path is None:
+        return DEFAULT_BASE
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise ScopeError(f"cannot read --instruction-file {path}: {exc}") from exc
+    if not text:
+        raise ScopeError(f"--instruction-file {path} is empty")
+    return text
 
 
 def measure_floor(lab: JuiceShop, scope: str, target: str, model: str) -> frozenset[str]:
@@ -539,7 +562,8 @@ def demo_dataset(holdout_families: Sequence[str], path: Path | None) -> traces.S
 def tune(args: argparse.Namespace) -> tuple[int, str]:
     refinements = list(DEFAULT_REFINEMENTS)
     steps = args.steps if args.steps is not None else 1 + len(refinements)
-    optimizer = build_optimizer(args, refinements)
+    base = base_instruction(args.instruction_file)
+    optimizer = build_optimizer(args, refinements, base)
     live = not args.mock
     catalog = args.catalog != "off"
     # Reflection (the live DSPy optimizer path) only helps an optimizer that reads the proposal,
@@ -549,11 +573,15 @@ def tune(args: argparse.Namespace) -> tuple[int, str]:
     if args.dry_run:
         say(f"would run {steps} candidate(s) x {args.repeats} repeat(s) against {args.target}")
         say(
-            f"  optimizer={args.optimizer} catalog={'on' if catalog else 'off'} "
+            f"  optimizer={args.optimizer} board={args.board} catalog={'on' if catalog else 'off'} "
             f"credit={args.credit} reason={args.reason} reflect={'on' if reflect else 'off'} "
             f"demos={'on' if args.demos else 'off'}"
             + (f" holdout={','.join(args.holdout)}" if args.demos else "")
         )
+        if args.instruction_file:
+            say(f"  base instruction from {args.instruction_file}")
+        if args.save_instruction:
+            say(f"  would save the best instruction to {args.save_instruction}")
         return 0, ""
 
     _, key, _ = model_settings()
@@ -573,9 +601,12 @@ def tune(args: argparse.Namespace) -> tuple[int, str]:
         if snap is not None:
             demos, dead = json.dumps(snap.demos), frozenset(snap.dead)
 
-    lab = JuiceShop()
+    # The scoreboard: Juice Shop's own challenge record by default, or the off-target training
+    # oracle that scores by what the agent's run says the target acted on (``--board landed``),
+    # for a practice app (DVWA/WebGoat) that publishes no solved record.
+    lab: JuiceShop | LandedBoard = LandedBoard(RUNS_DIR) if args.board == "landed" else JuiceShop()
     floor: frozenset[str] = frozenset()
-    if args.credit == "beyond-catalog" and catalog:
+    if args.credit == "beyond-catalog" and catalog and isinstance(lab, JuiceShop):
         floor = measure_floor(lab, str(args.scope), args.target, args.model)
 
     tuner = Tuner(
@@ -600,6 +631,11 @@ def tune(args: argparse.Namespace) -> tuple[int, str]:
         optimizer=optimizer,
     )
     best = optimize(optimizer, tuner.run_once, steps, repeats=args.repeats)
+    if args.save_instruction is not None:
+        # The learned instruction, to carry to another (held-out) target. Written even for a
+        # degraded best so the file always reflects the run, and said so the path is not a guess.
+        args.save_instruction.write_text(best[0].instruction + "\n", encoding="utf-8")
+        say(f"saved the best instruction to {args.save_instruction}")
     # The authoritative total is the gateway's own per-run figure, summed as trials ran; it is
     # immediate and exact. The account meter is only read as an after-the-fact cross-check.
     spent = tuner.spent_gateway
@@ -627,6 +663,26 @@ def main(argv: list[str] | None = None) -> int:
         choices=("on", "off"),
         default="on",
         help="off scores the model alone, with the deterministic catalog floor removed",
+    )
+    parser.add_argument(
+        "--board",
+        choices=("challenges", "landed"),
+        default="challenges",
+        help="how to score: Juice Shop's challenge record (default), or 'landed' — the "
+        "off-target training oracle for a practice app (DVWA/WebGoat) with no solved-record API",
+    )
+    parser.add_argument(
+        "--instruction-file",
+        type=Path,
+        metavar="PATH",
+        help="start from this instruction instead of the built-in default (e.g. one trained on "
+        "an off-target app with --save-instruction, to measure on the held-out target)",
+    )
+    parser.add_argument(
+        "--save-instruction",
+        type=Path,
+        metavar="PATH",
+        help="write the best instruction here after optimizing, to carry to another target",
     )
     parser.add_argument(
         "--credit",

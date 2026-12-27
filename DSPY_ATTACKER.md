@@ -361,6 +361,59 @@ catalog-off set, raising proven above the server-side SQLi/recon the model alrea
 with real stored/reflected XSS in its catalog-off reachable set is where the browser tools would
 move the number, and is the next control worth adding.
 
+### Off-target training: does it transfer to a held-out target?
+
+A score that comes from a Juice-Shop-specific catalog is a cheat sheet, not a skill. The test of
+skill is whether training on *other* apps raises the score on a target the training never saw. So:
+stand up DVWA behind the same fence (`scripts/practice-targets.sh`, `scope-dvwa.json`), tune the
+agent there with the catalog off, and then score Juice Shop blind with what was learned — Juice
+Shop never in the trainset.
+
+DVWA has no `/api/Challenges` to prove what was solved, so there is no scoreboard to rank a
+training run against. `LandedBoard` (`--board landed`) stands in during training only: it scores a
+run by the distinct requests the target acted on, read from the agent's own log. It is a
+deliberately weaker, self-reported signal; the held-out test uses the real Juice Shop scoreboard.
+The reflective (GEPA-style) optimizer ran on DVWA from the generic base instruction and evolved
+one, saved with `--save-instruction` and carried over with `--instruction-file`.
+
+Two honest limits shape the result. **DVWA's confinement**: its image bundles Apache + MySQL and
+runs them as root, so `cap_drop=ALL`, a non-root user and a read-only root all break startup
+(verified). DVWA gets the confinement it tolerates — `no-new-privileges`, the scope's mem/cpu/pid
+caps, a private bind — and the fence is the real containment; WebGoat, a non-root Spring Boot jar,
+would take the fuller set but was not needed to answer the question. **The agent's tools**: they
+follow redirects and report status only, with no cookie jar, so DVWA's authenticated vulnerability
+pages are out of reach — a `GET /vulnerabilities/sqli/?id=1'` returns *200* only because `requests`
+followed the 302 to the login page. The off-target "landed" signal is therefore mostly *reach*
+(login, index, the redirect target), not exploitation, and the evolved instruction was learned
+from that shallow signal.
+
+Held out on Juice Shop, blind, catalog off, `react`, five repeats each:
+
+| Arm | Proven per run | Mean | Spread |
+| --- | --- | ---: | --- |
+| control (base instruction) | 3, 2, 4, 2, 2 | **2.6** | 2–4, sd 0.8 |
+| trained, verbatim (keeps DVWA paths) | 5, 2, 4, 2, 2 | **3.0** | 2–5, sd 1.3 |
+| trained, generic (DVWA paths stripped) | 6, 2, 5, 3, 2 | **3.6** | 2–6, sd 1.6 |
+
+Against the catalog-off blind baseline of **3.0**, off-target training did **not** produce a
+credible lift. The evolved instruction carried DVWA-specific paths (`/vulnerabilities/sqli/`,
+`/login.php`) that are dead on Juice Shop; transferred verbatim it scored 3.0 — unchanged.
+Stripping those paths to the learned *technique* ("fuzz parameters with boolean/error/time-based
+SQLi and encoding variations, inspect response diffs; test auth bypass with SQLi in the username,
+weak credentials, CSRF-token reuse, session fixation") nudged the mean to 3.6, but at five repeats
+with a run-to-run spread of 2–6 that difference is inside the noise (a Welch t against the control
+gives p ≈ 0.3). What the trained instruction reliably did was make the agent *try* more — leads and
+attempts roughly doubled — without converting more: the model's catalog-off proven ceiling on
+Juice Shop sits around 3 regardless of the instruction.
+
+The defensible reading is that off-target training is sound in principle and now wired end to end,
+but it cannot pay off while the agent cannot reach an authenticated vulnerability surface. The
+blocker is the tools, not the method: a cookie jar, response bodies, and no automatic redirect
+following would let the agent authenticate and read what it gets back — unlocking DVWA's and
+WebGoat's real vuln surface for training, and Juice Shop's authenticated challenges for scoring.
+That tool work, not more practice targets, is what would make off-target training move the number.
+Total live spend for this experiment: **$0.041**.
+
 ## 10. References
 
 Gathered from the DSPy project and a web/arXiv/GitHub search on DSPy optimization and

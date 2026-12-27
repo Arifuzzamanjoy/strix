@@ -400,3 +400,33 @@ def test_report_shows_wasted_requests_per_trial_and_per_variant() -> None:
     assert "| 5 | gone (skipped) | 0 | 0 | — |" in report  # no requests, so no rate
     assert "- base: 3.0 proven, 4.0/8.0 wasted over 2 run(s)" in report
     assert "- demos: 4.0 proven, 0.0/8.0 wasted over 2 run(s)" in report
+
+
+def test_base_instruction_defaults_and_reads_a_file(tmp_path: Path) -> None:
+    # No file: the built-in default, so an ordinary run is unchanged.
+    assert tune.base_instruction(None) == tune.DEFAULT_BASE
+    # A file: its stripped contents, which is how an off-target-trained instruction is carried
+    # to the held-out target.
+    path = tmp_path / "trained.txt"
+    path.write_text("  probe for injection and auth bypass first  \n", encoding="utf-8")
+    assert tune.base_instruction(path) == "probe for injection and auth bypass first"
+
+
+def test_base_instruction_rejects_empty_or_missing(tmp_path: Path) -> None:
+    empty = tmp_path / "empty.txt"
+    empty.write_text("   \n", encoding="utf-8")
+    with pytest.raises(tune.ScopeError, match="empty"):
+        tune.base_instruction(empty)
+    with pytest.raises(tune.ScopeError, match="cannot read"):
+        tune.base_instruction(tmp_path / "missing.txt")
+
+
+def test_build_optimizer_starts_from_the_given_base() -> None:
+    args = SimpleNamespace(optimizer="textual", cost_penalty=0.0)
+    opt = tune.build_optimizer(args, ["refine A"], base="TRAINED BASE")
+    first = opt.propose([])  # step 0 is always the base instruction itself
+    assert first.instruction == "TRAINED BASE"
+    reflective = tune.build_optimizer(
+        SimpleNamespace(optimizer="reflective", cost_penalty=0.0), ["x"], base="TRAINED BASE"
+    )
+    assert reflective.propose([]).instruction == "TRAINED BASE"

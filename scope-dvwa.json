@@ -1,0 +1,27 @@
+{
+  "engagement": "offtarget-dvwa",
+  "domains": [
+    "dvwa.test"
+  ],
+  "lab_upstreams": {
+    "dvwa.test": "host.docker.internal:3002"
+  },
+  "exclude_paths": [
+    "/setup.php"
+  ],
+  "valid_until": "2027-12-31",
+  "window": {
+    "start": "00:00",
+    "end": "23:59",
+    "timezone": "UTC"
+  },
+  "max_hours_per_run": 0.1,
+  "max_hours_total": 3,
+  "max_budget_usd": 0.05,
+  "max_requests": 150,
+  "requests_per_second": 2,
+  "mode": "active",
+  "memory": "1536m",
+  "cpus": 1,
+  "pids": 512
+}

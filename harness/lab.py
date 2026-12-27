@@ -17,10 +17,17 @@ from __future__ import annotations
 import json
 import subprocess
 import time
-from dataclasses import dataclass
-from typing import Any, Protocol, runtime_checkable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import requests
+
+from harness.traces import landed_status
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 class LabError(RuntimeError):
@@ -263,3 +270,64 @@ class JuiceShop:
             else:
                 return
         raise LabError(f"{self.container} was not ready in {self.ready_timeout:g}s: {last}")
+
+
+@dataclass
+class LandedBoard:
+    """A training-only stand-in for a scoreboard, for targets with no solved-record API.
+
+    DVWA and WebGoat do not publish what an attack solved the way Juice Shop does at
+    ``GET /api/Challenges``, so there is no target-side ground truth to rank an off-target
+    training run against. This board supplies a *training* signal instead: it reads the agent's
+    own newest run and counts the distinct requests the target acted on (``landed`` — a 2xx/3xx,
+    or a 5xx that is itself the flaw), keyed by method and path. That trusts the agent's own
+    record of what landed, which is adequate for ranking instructions on a practice range but is
+    weaker than a scoreboard and is deliberately never reported as a benchmark number. The
+    held-out test on Juice Shop uses the real :class:`JuiceShop` scoreboard, never this one — the
+    separation is the whole point: train where the signal is cheap and self-reported, score where
+    the target itself proves the result.
+
+    It satisfies the same :class:`Scoreboard` seam (``reset``/``solved``). ``reset`` marks the
+    moment and reports nothing solved; ``solved`` then counts only a run whose findings were
+    written after that moment — the one the tuner just executed — so an earlier run's log on disk
+    is never mistaken for this trial's result.
+    """
+
+    runs_dir: Path
+    findings_name: str = "dspy-findings.json"
+    _since: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+    def reset(self) -> list[Challenge]:
+        """Mark the start of a trial. There is nothing to recreate and nothing is solved yet."""
+        self._since = datetime.now(UTC)
+        return []
+
+    def solved(self) -> list[Challenge]:
+        """The distinct attacks the target acted on in the run that just finished."""
+        run = self._newest_run()
+        if run is None:
+            return []
+        try:
+            data = json.loads((run / self.findings_name).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        attacks = data.get("attacks") if isinstance(data, dict) else None
+        if not isinstance(attacks, list):
+            return []
+        out: dict[str, Challenge] = {}
+        for item in attacks:
+            if not isinstance(item, dict):
+                continue
+            path = str(item.get("path") or "")
+            if path.startswith("/") and landed_status(item.get("status")):
+                key = f"{str(item.get('method') or 'GET').upper()} {path}"
+                out[key] = Challenge(key, key)
+        return list(out.values())
+
+    def _newest_run(self) -> Path | None:
+        candidates = [
+            found.parent
+            for found in self.runs_dir.glob(f"*-dspy-*/{self.findings_name}")
+            if datetime.fromtimestamp(found.stat().st_mtime, UTC) >= self._since
+        ]
+        return max(candidates, key=lambda p: p.stat().st_mtime, default=None)
