@@ -414,6 +414,51 @@ WebGoat's real vuln surface for training, and Juice Shop's authenticated challen
 That tool work, not more practice targets, is what would make off-target training move the number.
 Total live spend for this experiment: **$0.041**.
 
+### A persistent session in the HTTP tools
+
+The blocker above was then removed. The ReAct loop's `http_get`/`http_post` now share one
+`requests.Session`, so a login in one call is still in force in the next; they return a bounded
+slice of the response body, not just the status; and they no longer follow redirects — a 3xx is
+reported with its `Location`, so a bounce to a login page reads as exactly that instead of a
+misleading 200. Juice Shop hands its JWT back in the login body with no `Set-Cookie`, so the
+session mirrors the app's own single-page client: a token found in a JSON body is kept as the
+`token` cookie Juice Shop reads and as an `Authorization: Bearer` header for token-based APIs
+(`_find_token`/`_carry_auth` in `containers/dspy-agent/runner.py`). Cookies a target sets itself
+(a PHP session) are carried by the jar with no special handling. The tools still run inside the
+hardened sandbox and through the gateway allowlist; nothing about the fence changed.
+
+Re-running the blind baseline — `--catalog off`, `--reason react`, the generic base instruction,
+no demos, `deepseek-v4.1-flash`, active scope, a fresh Juice Shop per run, five repeats:
+
+| Arm (blind, catalog off, react) | Proven per run | Mean | Spread |
+| --- | --- | ---: | --- |
+| baseline, old tools (status only, follow redirects) | 2, 2, 2, 5, 4 | **3.0** | 2–5 |
+| **persistent session (jar + bodies + no redirect)** | 5, 4, 6, 5, 4 | **4.8** | 4–6, sd 0.8 |
+
+The authenticated surface was reached on **every** run: each one logged in with
+`POST /rest/user/login` and the carried token then returned data from protected endpoints
+(`/rest/user/whoami`, `/api/Users`, `/rest/basket/1`, `/rest/admin/application-version` all 200) —
+provably impossible with the old sessionless tools, which were bounced to a login page on every
+call. Total live spend for the five repeats: **$0.013** (settled key-meter delta, matching the
+gateway sum).
+
+What actually moved the number, though, is more subtle than "authentication", and a deterministic
+replay (no model, a fresh container per arm, the agent's own request set) pins it down. The lift is
+**reliable conversion of the server-side set**, not new authenticated challenges. Recon alone proves
+two every run (`Confidential Document`, `Security Policy`). The old tools left the model landing
+nothing beyond that on three of five runs (the 2,2,2 rows): blind to the response, it could not tell
+a working injection from a rejected one. With the body in hand it now converts the same three server-
+side challenges almost every run — `Error Handling` (`?q=test'))--`), `Login Admin` (SQLi login) and
+`User Credentials` (the `UNION SELECT … FROM Users` dump) — so the floor rose from 2 to 4.
+
+The honest caveat: the authenticated endpoints the model *chose* are not themselves scored Juice
+Shop challenges, so the session's auth, though exercised every run, did not directly add a proven
+challenge. The scored authenticated challenge within reach is the BOLA "View Basket": a logged-in
+`GET /rest/basket/2` (another user's basket) flips it, confirmed by hand (solved 3 → 4). The model
+went for its own basket (`/rest/basket/1`) and so never claimed it. Converting that reachable-but-
+untargeted surface is the next lever — an instruction hint or a demo, not a tool change — and it is
+deliberately left off the *blind* baseline measured here.
+
 ## 10. References
 
 Gathered from the DSPy project and a web/arXiv/GitHub search on DSPy optimization and

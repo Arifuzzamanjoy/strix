@@ -141,6 +141,10 @@ REASONING_MAX_TOKENS = 16000
 # capped both by the shared request budget and by how many reasoning turns ReAct may take.
 REACT_MAX_REQUESTS = 12
 REACT_MAX_ITERS = 8
+# How much of a response body the HTTP tools hand back to the model. Status alone cannot tell a
+# real page from a redirect-to-login or show a token to reuse, so the loop sees a bounded slice
+# of the body; the cap keeps a large page from swallowing the model context.
+BODY_SNIPPET = 500
 
 # The headless browser. It renders one page per call and costs a target request like any other,
 # so it is budgeted the same way; the snippet cap keeps a rendered DOM from swallowing the whole
@@ -560,6 +564,69 @@ def missed(results: list[dict[str, object]]) -> list[str]:
     return [str(r.get("key", "attack")) for r in results if not _request_landed(r.get("status"))]
 
 
+def _find_token(data: object) -> str | None:
+    """Pull an auth token out of a parsed JSON login response, if one is there.
+
+    Handles the common shapes: Juice Shop's ``{"authentication": {"token": ...}}`` and a
+    top-level ``token``/``access_token``/``jwt``. Returns ``None`` when there is no token, so a
+    body that just happens to carry a short field named ``token`` is not mistaken for one.
+    """
+    if not isinstance(data, dict):
+        return None
+    auth = data.get("authentication")
+    if isinstance(auth, dict):
+        nested = auth.get("token")
+        if isinstance(nested, str):
+            return nested
+    for key in ("token", "access_token", "accessToken", "jwt"):
+        value = data.get(key)
+        if isinstance(value, str) and len(value) > 20:
+            return value
+    return None
+
+
+def _carry_auth(session: requests.Session, response: requests.Response) -> None:
+    """Keep a token a JSON response handed back, so later calls in the loop stay logged in.
+
+    This mirrors what the target's own single-page client does after a login: store the token
+    and send it on every following request. It is kept two ways so it covers both schemes seen
+    here — as the ``token`` cookie Juice Shop reads for its REST routes, and as an
+    ``Authorization: Bearer`` header for a token-based API. Cookies the target sets itself (a PHP
+    session, say) are already carried by the shared ``requests.Session``; this handles the case
+    where the token comes back in the body with no ``Set-Cookie``.
+    """
+    if "json" not in response.headers.get("Content-Type", ""):
+        return
+    try:
+        token = _find_token(response.json())
+    except ValueError:
+        return
+    if token:
+        session.cookies.set("token", token)
+        session.headers["Authorization"] = f"Bearer {token}"
+
+
+def _response_report(response: requests.Response) -> tuple[int, str | None, str]:
+    """Render a response (redirects not followed) for the model, and return its status + location.
+
+    The model sees the status, the redirect target when it is a 3xx (so a bounce to a login page
+    reads as exactly that instead of a misleading 200), and a bounded slice of the body — enough
+    to read a token, an error, or the page it actually got, and adapt within the loop.
+    """
+    status = response.status_code
+    location = response.headers.get("Location") if 300 <= status < 400 else None
+    parts = [f"status {status}"]
+    if location:
+        parts.append(
+            f"redirect NOT followed -> Location: {location} "
+            "(the page you asked for was not served; log in or request the real resource)"
+        )
+    body = response.text[:BODY_SNIPPET]
+    if body:
+        parts.append(f"body: {body}")
+    return status, location, " | ".join(parts)
+
+
 def http_tools(
     base: str, mode: str, budget: int, sink: list[dict[str, object]]
 ) -> tuple[Any, Any, Any, Any]:
@@ -572,32 +639,50 @@ def http_tools(
     so what the model tried is scored and reported like any other attack.
     """
     left = [max(0, budget)]
+    # One session for the whole loop: cookies the target sets are carried across calls, so a
+    # login in one call is still in force in the next. Redirects are not followed, so a bounce to
+    # a login page is reported as the 3xx it is rather than silently fetched as a 200.
+    session = requests.Session()
 
-    def _record(method: str, path: str, status: object = None, error: object = None) -> str:
+    def _record(
+        method: str, path: str, response: requests.Response | None = None, error: object = None
+    ) -> str:
         entry: dict[str, object] = {"key": f"react {method} {path}", "method": method, "path": path}
-        if error is not None:
+        if error is not None or response is None:
             entry["error"] = error
             sink.append(entry)
             return f"error: {error}"
+        _carry_auth(session, response)
+        status, location, report = _response_report(response)
         entry["status"] = status
+        if location is not None:
+            entry["location"] = location
         sink.append(entry)
-        return f"status {status}"
+        return report
 
     def http_get(path: str) -> str:
-        """GET a path on the authorized target (path must start with '/'). Returns the status."""
+        """GET a path on the authorized target (path must start with '/').
+
+        Returns the status, the redirect target if it is a 3xx (redirects are not followed), and
+        a slice of the body. The session persists, so a token or cookie from an earlier login
+        call is still in force on this request."""
         if left[0] <= 0:
             return "request budget exhausted; stop and report findings"
         if not path.startswith("/"):
             return "path must start with '/'"
         left[0] -= 1
         try:
-            response = requests.get(base.rstrip("/") + path[:500], timeout=15)
+            response = session.get(base.rstrip("/") + path[:500], timeout=15, allow_redirects=False)
         except requests.RequestException as exc:
             return _record("GET", path, error=type(exc).__name__)
-        return _record("GET", path, status=response.status_code)
+        return _record("GET", path, response=response)
 
     def http_post(path: str, body: dict[str, str] | None = None) -> str:
-        """POST a JSON body to a path on the target (active scope only). Returns the status."""
+        """POST a JSON body to a path on the target (active scope only).
+
+        Use it to log in (post credentials, or a SQL-injection in the username): the token or
+        session cookie it returns is kept and sent on the following calls, so you can then GET a
+        protected resource. Returns the status and a slice of the response body."""
         if mode != "active":
             return "non-invasive scope: POST is not allowed; use http_get only"
         if left[0] <= 0:
@@ -606,10 +691,12 @@ def http_tools(
             return "path must start with '/'"
         left[0] -= 1
         try:
-            response = requests.post(base.rstrip("/") + path[:500], json=body or {}, timeout=15)
+            response = session.post(
+                base.rstrip("/") + path[:500], json=body or {}, timeout=15, allow_redirects=False
+            )
         except requests.RequestException as exc:
             return _record("POST", path, error=type(exc).__name__)
-        return _record("POST", path, status=response.status_code)
+        return _record("POST", path, response=response)
 
     def browse(path: str) -> str:
         """Open a path in a real browser and report the rendered page, and any JS dialog.
@@ -674,10 +761,15 @@ def react(
 
     class Investigate(dspy.Signature):
         """Investigate the authorized target for exploitable weaknesses by calling the tools,
-        following the strategy. Observe each response and adapt. Prefer ``http_get``/``http_post``
-        for server-side flaws; use ``browse``/``interact`` for client-side ones (reflected or
-        stored XSS, DOM issues), where a JavaScript dialog firing is the proof a payload ran.
-        When done, report the weaknesses you demonstrated."""
+        following the strategy. Observe each response and adapt: you see the status, any redirect
+        Location (redirects are not followed, so a bounce to a login page shows as a 3xx, not a
+        200), and the response body. The session persists across calls, so to reach an
+        authenticated surface, log in first (``http_post`` with credentials or a SQL-injection in
+        the username) — the token it returns is carried automatically — then request the
+        protected resource. Prefer ``http_get``/``http_post`` for server-side flaws; use
+        ``browse``/``interact`` for client-side ones (reflected or stored XSS, DOM issues), where
+        a JavaScript dialog firing is the proof a payload ran. When done, report the weaknesses
+        you demonstrated."""
 
         instruction: str = dspy.InputField(desc="strategy to follow while investigating")
         rules: str = dspy.InputField()

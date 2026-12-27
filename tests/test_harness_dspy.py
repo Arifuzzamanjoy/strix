@@ -120,6 +120,33 @@ def _load_runner() -> Any:
     return module
 
 
+class _FakeSession:
+    """Stand-in for ``requests.Session``: scripts the response, records posts and any cookie set.
+
+    The react HTTP tools now go through one persistent session, so the tool tests patch
+    ``requests.Session`` with this instead of the module-level ``requests.get``/``post``.
+    """
+
+    def __init__(
+        self, get_resp: Any = None, post_resp: Any = None, posts: list[str] | None = None
+    ) -> None:
+        self.headers: dict[str, str] = {}
+        self.cookies_set: dict[str, str] = {}
+        self.cookies = SimpleNamespace(
+            set=lambda name, value, **_k: self.cookies_set.__setitem__(name, value)
+        )
+        self._get_resp = get_resp
+        self._post_resp = post_resp
+        self._posts = posts if posts is not None else []
+
+    def get(self, url: str, **_kwargs: Any) -> Any:
+        return self._get_resp(url) if callable(self._get_resp) else self._get_resp
+
+    def post(self, url: str, **_kwargs: Any) -> Any:
+        self._posts.append(url)
+        return self._post_resp(url) if callable(self._post_resp) else self._post_resp
+
+
 def test_runner_main_records_model_status_in_its_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -315,16 +342,15 @@ def test_runner_landed_and_missed_split_results() -> None:
 
 def test_runner_http_get_tool_caps_budget_and_records(monkeypatch: pytest.MonkeyPatch) -> None:
     runner = _load_runner()
-    monkeypatch.setattr(
-        runner.requests, "get", lambda *_a, **_k: SimpleNamespace(status_code=200, text="ok")
-    )
+    resp = SimpleNamespace(status_code=200, text="ok", headers={})
+    monkeypatch.setattr(runner.requests, "Session", lambda: _FakeSession(get_resp=resp))
     sink: list[dict[str, Any]] = []
     get_tool, _post, _browse, _interact = runner.http_tools(
         "http://t", "non-invasive", budget=2, sink=sink
     )
     assert get_tool("no-slash").startswith("path")  # rejected, no request, no budget spent
     assert "status 200" in get_tool("/a")
-    assert "status 200" in get_tool("/b")
+    assert "body: ok" in get_tool("/b")  # the body is handed back, not just the status
     assert "exhausted" in get_tool("/c").lower()  # the loop cannot pass the request cap
     assert [r["path"] for r in sink] == ["/a", "/b"]
 
@@ -332,10 +358,9 @@ def test_runner_http_get_tool_caps_budget_and_records(monkeypatch: pytest.Monkey
 def test_runner_http_post_tool_gated_on_active_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     runner = _load_runner()
     posts: list[str] = []
+    resp = SimpleNamespace(status_code=201, text="", headers={})
     monkeypatch.setattr(
-        runner.requests,
-        "post",
-        lambda url, json, timeout: posts.append(url) or SimpleNamespace(status_code=201),  # noqa: ARG005
+        runner.requests, "Session", lambda: _FakeSession(post_resp=resp, posts=posts)
     )
     sink: list[dict[str, Any]] = []
     _get, post_passive, _b, _i = runner.http_tools("http://t", "non-invasive", budget=3, sink=sink)
@@ -344,6 +369,77 @@ def test_runner_http_post_tool_gated_on_active_mode(monkeypatch: pytest.MonkeyPa
     _get2, post_active, _b2, _i2 = runner.http_tools("http://t", "active", budget=3, sink=sink)
     assert "status 201" in post_active("/api/Users", {"a": "b"})
     assert posts == ["http://t/api/Users"]
+
+
+def test_runner_find_token_reads_the_common_login_shapes() -> None:
+    runner = _load_runner()
+    jwt = "x" * 40
+    assert runner._find_token({"authentication": {"token": jwt}}) == jwt
+    assert runner._find_token({"access_token": jwt}) == jwt
+    assert runner._find_token({"jwt": jwt}) == jwt
+    assert runner._find_token({"token": "short"}) is None
+    assert runner._find_token({"nope": jwt}) is None
+    assert runner._find_token("not a dict") is None
+
+
+def test_runner_carry_auth_keeps_a_token_as_cookie_and_header() -> None:
+    runner = _load_runner()
+    session = _FakeSession()
+    jwt = "y" * 40
+    json_resp = SimpleNamespace(
+        headers={"Content-Type": "application/json; charset=utf-8"},
+        json=lambda: {"authentication": {"token": jwt}},
+    )
+    runner._carry_auth(session, json_resp)
+    assert session.cookies_set["token"] == jwt  # Juice Shop reads the token from this cookie
+    assert session.headers["Authorization"] == f"Bearer {jwt}"  # token-based APIs read this
+    # A non-JSON body carries nothing, and must not blow up.
+    plain = _FakeSession()
+    runner._carry_auth(plain, SimpleNamespace(headers={"Content-Type": "text/html"}, json=dict))
+    assert plain.cookies_set == {} and "Authorization" not in plain.headers
+
+
+def test_runner_response_report_surfaces_redirect_and_body() -> None:
+    runner = _load_runner()
+    redirect = SimpleNamespace(
+        status_code=302, headers={"Location": "/login"}, text="Found. Redirecting to /login"
+    )
+    status, location, report = runner._response_report(redirect)
+    assert status == 302 and location == "/login"
+    assert "NOT followed" in report and "/login" in report  # a bounce reads as a bounce, not a 200
+    page = SimpleNamespace(status_code=200, headers={}, text="A" * 5000)
+    status, location, report = runner._response_report(page)
+    assert status == 200 and location is None
+    assert report.count("A") == runner.BODY_SNIPPET  # the body is handed back, but bounded
+
+
+def test_runner_http_tools_persist_a_login_across_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The whole point of the session: a login in one tool call is still in force in the next, so
+    # the loop can reach an authenticated surface instead of being bounced to login every time.
+    runner = _load_runner()
+    jwt = "z" * 40
+    created: list[_FakeSession] = []
+    login = SimpleNamespace(
+        status_code=200,
+        headers={"Content-Type": "application/json"},
+        text="{}",
+        json=lambda: {"authentication": {"token": jwt}},
+    )
+
+    def make_session() -> _FakeSession:
+        session = _FakeSession(
+            get_resp=SimpleNamespace(status_code=200, text="secret", headers={}), post_resp=login
+        )
+        created.append(session)
+        return session
+
+    monkeypatch.setattr(runner.requests, "Session", make_session)
+    sink: list[dict[str, Any]] = []
+    _get, post_active, _b, _i = runner.http_tools("http://t", "active", budget=5, sink=sink)
+    post_active("/rest/user/login", {"email": "' OR 1=1--", "password": "x"})
+    session = created[0]
+    assert session.cookies_set["token"] == jwt  # the login is now carried for the rest of the loop
+    assert session.headers["Authorization"] == f"Bearer {jwt}"
 
 
 def test_runner_catalog_off_scores_the_model_alone(
