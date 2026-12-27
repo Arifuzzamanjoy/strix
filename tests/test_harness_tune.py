@@ -12,7 +12,7 @@ import pytest
 
 from harness import tune
 from harness.frameworks.dspy_agent import SAVED as DSPY_FINDINGS
-from harness.lab import Challenge
+from harness.lab import Challenge, JuiceShop, LandedBoard, WebGoat
 from harness.optimize import Feedback, ReflectiveOptimizer, RunConfig, Score
 
 
@@ -430,3 +430,9 @@ def test_build_optimizer_starts_from_the_given_base() -> None:
         SimpleNamespace(optimizer="reflective", cost_penalty=0.0), ["x"], base="TRAINED BASE"
     )
     assert reflective.propose([]).instruction == "TRAINED BASE"
+
+
+def test_select_board_picks_the_right_scoreboard() -> None:
+    assert isinstance(tune.select_board("challenges"), JuiceShop)
+    assert isinstance(tune.select_board("webgoat"), WebGoat)
+    assert isinstance(tune.select_board("landed"), LandedBoard)

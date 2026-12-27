@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# Start off-target practice apps (DVWA and/or WebGoat) as training targets for the benchmark.
+# Start off-target apps (DVWA and/or WebGoat) for the benchmark. DVWA is a training range
+# (scored by the self-reported harness.lab.LandedBoard); WebGoat is the second, unseen scoring
+# target — harness.lab.WebGoat reads its own per-user solved record, so it yields a real
+# generality number the same way Juice Shop does.
 #
 # These are stood up the same way as the Juice Shop target (scripts/juice-shop.sh): the port is
 # published on the Docker bridge gateway (172.17.0.1 by default), not on all interfaces, so the
@@ -25,7 +28,10 @@ WEBGOAT_PORT="${3:-3003}"
 BIND="${4:-172.17.0.1}"
 
 DVWA_IMAGE="vulnerables/web-dvwa:latest"
-WEBGOAT_IMAGE="webgoat/webgoat:latest"
+# Pinned so the WebGoat generality score is reproducible (digest
+# sha256:01672eb9aeba60d042ae1131d6de683b98fa64e9da60fa5d3daad2642a6795dd). The harness scores it
+# with harness.lab.WebGoat, which expects this pin — keep the two in step.
+WEBGOAT_IMAGE="webgoat/webgoat:v2023.8"
 
 wait_http() {  # url attempts
   local url="$1" attempts="$2" i code

@@ -459,7 +459,62 @@ went for its own basket (`/rest/basket/1`) and so never claimed it. Converting t
 untargeted surface is the next lever — an instruction hint or a demo, not a tool change — and it is
 deliberately left off the *blind* baseline measured here.
 
-## 10. References
+## 10. Generality: a second, unseen target
+
+A score that only exists on Juice Shop is a cheat sheet, not a capability. The deterministic
+catalog is the clearest case: it is a hand-written list of Juice Shop paths and payloads, so its
+17 proven challenges say nothing about any other target. The test of generality is a second app
+the catalog was never written for, stood up behind the same fence and scored **the same way** —
+by the target's own record of what was solved.
+
+**WebGoat is that target** (`harness.lab.WebGoat`, pinned `webgoat/webgoat:v2023.8`), stood up by
+`scripts/practice-targets.sh` behind the gateway allowlist (`scope-webgoat.json`), with the fuller
+confinement its non-root Spring Boot image tolerates (`cap_drop=ALL`, no-new-privileges, the scope
+caps, a private bind). WebGoat is unlike Juice Shop in the ways that matter: it tracks progress
+**per authenticated user**, not in one global record, and gates every lesson behind a login. So a
+fresh target is a freshly registered user, and the scoreboard reads WebGoat's own record the only
+way it is exposed — log in, walk the lesson menu, load each lesson so its tracker is restored from
+the database, and union the assignments WebGoat marks solved (93 across 37 lessons in this image).
+This was validated end to end: a fresh user reads 0 solved, and after one assignment is solved by
+hand the scoreboard reports exactly it. Juice Shop stays pinned at `v17.1.0` — the pin all the
+blind runs above already used. (The brief asked to match "GovernSafe's" pin; no such reference
+exists anywhere in this repository, so `v17.1.0` is kept and flagged here rather than guessed.)
+
+**How much of the 17 transfers: none.** Running the deterministic catalog against WebGoat (a free
+mock run — the catalog needs no model) proves **0**: all 14 catalog requests go to Juice-Shop paths
+(`/ftp/acquisitions.md`, `/rest/products/search`, `/rest/user/login`, …) that simply 404 on
+WebGoat. 0 of 17.
+
+**Blind, catalog off, both targets scored the same way** — `react`, base instruction, no demos,
+`deepseek-v4.1-flash`, five repeats, the persistent-session tools from §9:
+
+| Target (blind, catalog off, react) | Proven per run | Mean | Cost/run | Total |
+| --- | --- | ---: | ---: | ---: |
+| Juice Shop, pinned v17.1.0 (seen) | 5, 4, 6, 5, 4 | **4.8** | ~$0.0026 | $0.013 |
+| WebGoat, pinned v2023.8 (**unseen**) | 0, 0, 0, 0, 0 | **0.0** | ~$0.0013 | $0.006 |
+
+The catalog floor for comparison is Juice Shop's **17** (active scope; 10 non-invasive). So the
+generality number is stark: against the unseen target the agent proves **nothing**, and none of the
+17 transfers.
+
+The runs show *why*, and it is an honest mix of capability and tool limits. With the §9 tools the
+agent did the right thing: it followed the root redirect to `/WebGoat/login` (surfaced because
+redirects are no longer auto-followed), fetched the login page, and tried to authenticate —
+`POST /WebGoat/login`, three times. Every attempt bounced back to `login?error`, for two reasons
+that compound: it has no account on a target it has never seen, and its `http_post` sends a JSON
+body while WebGoat's login is an `application/x-www-form-urlencoded` form, so the credentials never
+parse. WebGoat gates **all** scorable surface behind that login, so a blind agent that cannot get
+through it proves zero — not because it ran out of ideas, but because it cannot reach the board.
+
+The defensible reading: the benchmark's 17 is entirely Juice-Shop-specific, and a blind agent's
+catalog-off capability does **not** generalize to an unseen, auth-gated target as the harness
+stands. Part of that is a real capability gap and part is a tool gap — a form-encoded POST and a
+way to carry provided test credentials would at least let the agent reach WebGoat's vulnerability
+surface, turning a structural 0 into a real measurement; that is the next tool-work item, the
+sibling of the cookie-jar work in §9. Total live spend for this generality experiment: **$0.006**
+(the WebGoat repeats; the Juice Shop column reuses §9's already-measured runs).
+
+## 11. References
 
 Gathered from the DSPy project and a web/arXiv/GitHub search on DSPy optimization and
 LLM-based penetration testing. DSPy docs are authoritative; the pentest papers are recent

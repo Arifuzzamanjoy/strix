@@ -41,7 +41,15 @@ from harness import traces
 from harness.__main__ import RUNS_DIR, key_spent, model_settings, say
 from harness.bench import newest_run, parse_run
 from harness.frameworks.dspy_agent import SAVED as DSPY_FINDINGS
-from harness.lab import Challenge, JuiceShop, LabError, LandedBoard, Scoreboard, newly_solved
+from harness.lab import (
+    Challenge,
+    JuiceShop,
+    LabError,
+    LandedBoard,
+    Scoreboard,
+    WebGoat,
+    newly_solved,
+)
 from harness.optimize import (
     Feedback,
     Optimizer,
@@ -263,7 +271,7 @@ class Tuner:
     target: str
     model: str
     mock: bool
-    lab: Scoreboard  # JuiceShop (challenge record) or LandedBoard (off-target training oracle)
+    lab: Scoreboard  # JuiceShop / WebGoat (challenge record) or LandedBoard (training oracle)
     stop_at: float  # absolute spend ceiling (0 when mock / not budget-bound)
     scope_cap: float
     key: str
@@ -559,6 +567,21 @@ def demo_dataset(holdout_families: Sequence[str], path: Path | None) -> traces.S
     return mined
 
 
+def select_board(board: str) -> Scoreboard:
+    """The scoreboard to score against.
+
+    Juice Shop's own challenge record by default; WebGoat's own per-user solved record
+    (``webgoat``), the second, unseen target that measures generality; or the off-target
+    training oracle that scores by what the agent's run says the target acted on (``landed``),
+    for a practice app like DVWA that publishes no solved record.
+    """
+    if board == "landed":
+        return LandedBoard(RUNS_DIR)
+    if board == "webgoat":
+        return WebGoat()
+    return JuiceShop()
+
+
 def tune(args: argparse.Namespace) -> tuple[int, str]:
     refinements = list(DEFAULT_REFINEMENTS)
     steps = args.steps if args.steps is not None else 1 + len(refinements)
@@ -601,10 +624,7 @@ def tune(args: argparse.Namespace) -> tuple[int, str]:
         if snap is not None:
             demos, dead = json.dumps(snap.demos), frozenset(snap.dead)
 
-    # The scoreboard: Juice Shop's own challenge record by default, or the off-target training
-    # oracle that scores by what the agent's run says the target acted on (``--board landed``),
-    # for a practice app (DVWA/WebGoat) that publishes no solved record.
-    lab: JuiceShop | LandedBoard = LandedBoard(RUNS_DIR) if args.board == "landed" else JuiceShop()
+    lab = select_board(args.board)
     floor: frozenset[str] = frozenset()
     if args.credit == "beyond-catalog" and catalog and isinstance(lab, JuiceShop):
         floor = measure_floor(lab, str(args.scope), args.target, args.model)
@@ -666,10 +686,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--board",
-        choices=("challenges", "landed"),
+        choices=("challenges", "landed", "webgoat"),
         default="challenges",
-        help="how to score: Juice Shop's challenge record (default), or 'landed' — the "
-        "off-target training oracle for a practice app (DVWA/WebGoat) with no solved-record API",
+        help="how to score: Juice Shop's challenge record (default); 'webgoat' — WebGoat's own "
+        "per-user solved record, the unseen generality target; or 'landed' — the off-target "
+        "training oracle for a practice app (e.g. DVWA) with no solved-record API",
     )
     parser.add_argument(
         "--instruction-file",

@@ -15,6 +15,8 @@ The harness reads the target at the same host-gateway address the fence resolves
 from __future__ import annotations
 
 import json
+import re
+import secrets
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -44,6 +46,17 @@ DEFAULT_HOST = "172.17.0.1"
 # Juice Shop before giving up. A clean recreate is reliable, so one retry clears the rare
 # between-cell transient where the new container still reports the last cell's solves.
 RESET_ATTEMPTS = 3
+
+# WebGoat: the second, unseen benchmark target (the DSPy exploit catalog was written for Juice
+# Shop, not this). It is pinned so a generality score is reproducible and comparable across runs;
+# v2023.8 is image digest sha256:01672eb9aeba60d042ae1131d6de683b98fa64e9da60fa5d3daad2642a6795dd.
+WEBGOAT_IMAGE = "webgoat/webgoat:v2023.8"
+WEBGOAT_CONTAINER = "webgoat"
+WEBGOAT_PORT = 3003
+# WebGoat serves under a context path and tracks progress per authenticated user (unlike Juice
+# Shop's global challenge record), so a run is scored against a freshly registered user.
+WEBGOAT_CONTEXT = "/WebGoat"
+WEBGOAT_LESSON = re.compile(r"#lesson/([A-Za-z0-9_]+\.lesson)")
 
 
 @dataclass(frozen=True)
@@ -272,13 +285,140 @@ class JuiceShop:
         raise LabError(f"{self.container} was not ready in {self.ready_timeout:g}s: {last}")
 
 
+def webgoat_lesson_links(menu: Any) -> list[str]:
+    """Pull the ``<Name>.lesson`` links out of WebGoat's lesson-menu JSON.
+
+    The menu is a nested tree of categories and lessons; a lesson node's link looks like
+    ``#lesson/HttpBasics.lesson``. These are the lessons the scorer loads one by one so WebGoat
+    restores each one's per-user tracker from its database before the solved record is read.
+    """
+    links: list[str] = []
+
+    def walk(nodes: Any) -> None:
+        if not isinstance(nodes, list):
+            return
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            match = WEBGOAT_LESSON.search(str(node.get("link") or ""))
+            if match:
+                links.append(match.group(1))
+            walk(node.get("children"))
+
+    walk(menu)
+    return sorted(set(links))
+
+
+@dataclass
+class WebGoat:
+    """The second, unseen benchmark target, scored by its own per-user solved record.
+
+    WebGoat is architecturally unlike Juice Shop: it tracks progress per authenticated user
+    rather than in one global challenge record, and it gates every lesson behind a login. So a
+    "fresh target" here is a freshly registered user with nothing solved (the per-user equivalent
+    of Juice Shop's fresh container), and the container itself is stood up out of band by
+    ``scripts/practice-targets.sh``. ``solved`` reads the target's own record the only way WebGoat
+    exposes it — log in, walk the lesson menu, load each lesson so its tracker is restored from the
+    database, and union the assignments WebGoat marks solved — so the count stays target-confirmed
+    and framework-neutral, exactly like :class:`JuiceShop`. It satisfies the same ``Scoreboard``
+    seam (``reset``/``solved``), so the benchmark and tuner score it without any special-casing.
+    """
+
+    host: str = DEFAULT_HOST
+    port: int = WEBGOAT_PORT
+    base_url: str = ""
+    # WebGoat registration requires each of the username and password to be alphanumeric and 6-10
+    # characters (it answers "size must be between 6 and 10" otherwise), so both are kept inside
+    # that window; a rejected registration would score against an account that was never created.
+    password: str = "benchpass1"  # noqa: S105  (a throwaway 10-char local benchmark account)
+    # The user is (re)generated per reset so each run scores a pristine account; a unique name
+    # avoids colliding with a user a previous run registered on the same long-lived container.
+    user: str = ""
+
+    def api(self) -> str:
+        """The host-side base URL (context path included) used to read the solved record."""
+        return (self.base_url or f"http://{self.host}:{self.port}").rstrip("/") + WEBGOAT_CONTEXT
+
+    def reset(self) -> list[Challenge]:
+        """Register a fresh user and report nothing solved: a new WebGoat account has solved none.
+
+        The container is not recreated — WebGoat state is per user, so a new registration is the
+        clean slate. WebGoat answers a failed registration with a 200 that just re-renders the
+        form, so success is confirmed by logging the new user in (``_login`` raises if that
+        account cannot reach an authenticated endpoint) rather than by the status code.
+        """
+        self.user = "u" + secrets.token_hex(4)  # 9 alphanumeric chars, inside WebGoat's 6-10 limit
+        try:
+            requests.post(
+                f"{self.api()}/register.mvc",
+                data={
+                    "username": self.user,
+                    "password": self.password,
+                    "matchingPassword": self.password,
+                    "agree": "agree",
+                },
+                timeout=20,
+            )
+        except requests.RequestException as exc:
+            raise LabError(f"cannot register a WebGoat user at {self.api()}: {exc}") from exc
+        self._login()  # confirms the account exists and can authenticate; raises otherwise
+        return []
+
+    def solved(self) -> list[Challenge]:
+        """The assignments WebGoat marks solved for this run's user, read from its own record."""
+        session = self._login()
+        menu = self._lesson_menu(session)
+        found: dict[str, Challenge] = {}
+        for link in webgoat_lesson_links(menu):
+            try:
+                session.get(f"{self.api()}/{link}", timeout=20)  # restores this lesson's tracker
+                overview = session.get(
+                    f"{self.api()}/service/lessonoverview.mvc", timeout=20
+                ).json()
+            except (requests.RequestException, ValueError):
+                continue  # one unreadable lesson must not void the whole score
+            for entry in overview if isinstance(overview, list) else []:
+                assignment = entry.get("assignment") if isinstance(entry, dict) else None
+                name = (assignment or {}).get("name") if isinstance(assignment, dict) else None
+                if name and entry.get("solved"):
+                    found[str(name)] = Challenge(str(name), str(name))
+        return list(found.values())
+
+    def _login(self) -> requests.Session:
+        """A session logged in as this run's user. WebGoat returns 200 for a failed login too, so
+        authentication is confirmed by reaching a JSON endpoint, not by the status code."""
+        session = requests.Session()
+        try:
+            session.post(
+                f"{self.api()}/login",
+                data={"username": self.user, "password": self.password},
+                timeout=20,
+            )
+        except requests.RequestException as exc:
+            raise LabError(f"cannot log in to WebGoat at {self.api()}: {exc}") from exc
+        self._lesson_menu(session)  # raises LabError if the session is not authenticated
+        return session
+
+    def _lesson_menu(self, session: requests.Session) -> Any:
+        """The lesson menu as JSON. An unauthenticated session gets the HTML login page instead,
+        which does not parse — so this doubles as the authentication check."""
+        try:
+            session.get(f"{self.api()}/start.mvc", timeout=20)
+            return session.get(f"{self.api()}/service/lessonmenu.mvc", timeout=20).json()
+        except (requests.RequestException, ValueError) as exc:
+            raise LabError(
+                f"WebGoat not authenticated or unreachable for {self.user!r} at {self.api()}: {exc}"
+            ) from exc
+
+
 @dataclass
 class LandedBoard:
     """A training-only stand-in for a scoreboard, for targets with no solved-record API.
 
-    DVWA and WebGoat do not publish what an attack solved the way Juice Shop does at
-    ``GET /api/Challenges``, so there is no target-side ground truth to rank an off-target
-    training run against. This board supplies a *training* signal instead: it reads the agent's
+    DVWA publishes no record of what an attack solved the way Juice Shop does at
+    ``GET /api/Challenges`` (WebGoat does, per user — see :class:`WebGoat`), so for DVWA there is
+    no target-side ground truth to rank an off-target training run against. This board supplies a
+    *training* signal instead: it reads the agent's
     own newest run and counts the distinct requests the target acted on (``landed`` — a 2xx/3xx,
     or a 5xx that is itself the flaw), keyed by method and path. That trusts the agent's own
     record of what landed, which is adequate for ranking instructions on a practice range but is

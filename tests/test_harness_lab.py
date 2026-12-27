@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from harness import lab
-from harness.lab import Challenge, JuiceShop, LabError, LandedBoard
+from harness.lab import Challenge, JuiceShop, LabError, LandedBoard, WebGoat, webgoat_lesson_links
 
 
 if TYPE_CHECKING:
@@ -272,3 +272,97 @@ def test_landed_board_is_empty_when_no_run_or_bad_file(tmp_path: Path) -> None:
     run.mkdir()
     (run / "dspy-findings.json").write_text("{not json", encoding="utf-8")
     assert board.solved() == []  # a malformed findings file is not a crash
+
+
+# --- WebGoat: the second, unseen scoring target --------------------------------------------------
+
+
+def test_webgoat_api_includes_the_context_path() -> None:
+    assert WebGoat().api() == "http://172.17.0.1:3003/WebGoat"
+    assert WebGoat(host="127.0.0.1", port=9).api() == "http://127.0.0.1:9/WebGoat"
+    assert WebGoat(base_url="http://x.test:3003/").api() == "http://x.test:3003/WebGoat"
+
+
+def test_webgoat_lesson_links_parses_and_dedupes_the_menu_tree() -> None:
+    menu = [
+        {
+            "type": "category",
+            "children": [
+                {"link": "#lesson/HttpBasics.lesson", "type": "lesson"},
+                {"link": "#lesson/SqlInjection.lesson", "type": "lesson"},
+            ],
+        },
+        {"link": "#lesson/HttpBasics.lesson"},  # a duplicate collapses
+        {"link": "not-a-lesson"},  # ignored
+    ]
+    assert webgoat_lesson_links(menu) == ["HttpBasics.lesson", "SqlInjection.lesson"]
+    assert webgoat_lesson_links("garbage") == []
+
+
+class _FakeWGSession:
+    """Scripts WebGoat's endpoints: the lesson menu and the per-lesson solved overview."""
+
+    def __init__(self, menu: Any, overview: Any) -> None:
+        self._menu, self._overview = menu, overview
+
+    def post(self, _url: str, **_kw: Any) -> Any:  # login
+        return SimpleNamespace()
+
+    def get(self, url: str, **_kw: Any) -> Any:
+        if url.endswith("lessonmenu.mvc"):
+            return SimpleNamespace(json=lambda: self._menu)
+        if url.endswith("lessonoverview.mvc"):
+            return SimpleNamespace(json=lambda: self._overview)
+        return SimpleNamespace(json=dict)  # start.mvc / a .lesson load
+
+
+def _wire_webgoat(monkeypatch: pytest.MonkeyPatch, session: Any) -> None:
+    monkeypatch.setattr(lab.requests, "post", lambda *_a, **_k: SimpleNamespace())
+    monkeypatch.setattr(lab.requests, "Session", lambda: session)
+
+
+def test_webgoat_solved_reads_the_targets_own_record(monkeypatch: pytest.MonkeyPatch) -> None:
+    menu = [
+        {
+            "children": [
+                {"link": "#lesson/HttpBasics.lesson"},
+                {"link": "#lesson/SqlInjection.lesson"},
+            ]
+        }
+    ]
+    overview = [
+        {"assignment": {"name": "HttpBasicsLesson"}, "solved": True},
+        {"assignment": {"name": "SqlInjectionMitigations5a"}, "solved": False},
+        {"assignment": {"name": "HttpBasicsLesson"}, "solved": True},  # seen again, deduped
+    ]
+    _wire_webgoat(monkeypatch, _FakeWGSession(menu, overview))
+    solved = WebGoat(user="u0").solved()
+    assert [c.key for c in solved] == ["HttpBasicsLesson"]  # only the solved assignment, once
+
+
+def test_webgoat_reset_registers_a_fresh_user_and_reports_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _wire_webgoat(monkeypatch, _FakeWGSession([], []))  # authenticates; no lessons, nothing solved
+    board = WebGoat()
+    assert board.reset() == []
+    assert board.user and "_" not in board.user  # a fresh, alphanumeric (6-10 char) username
+
+
+def test_webgoat_raises_when_the_session_is_not_authenticated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _unauth_menu() -> Any:
+        raise ValueError("HTML login page, not JSON")
+
+    session = _FakeWGSession([], [])
+    monkeypatch.setattr(
+        session,
+        "get",
+        lambda url, **_k: SimpleNamespace(
+            json=_unauth_menu if url.endswith("lessonmenu.mvc") else dict
+        ),
+    )
+    _wire_webgoat(monkeypatch, session)
+    with pytest.raises(LabError, match="not authenticated"):
+        WebGoat().reset()  # a failed registration/login surfaces instead of scoring a phantom user
