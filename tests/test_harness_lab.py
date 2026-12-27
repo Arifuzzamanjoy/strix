@@ -300,12 +300,16 @@ def test_webgoat_lesson_links_parses_and_dedupes_the_menu_tree() -> None:
 
 
 class _FakeWGSession:
-    """Scripts WebGoat's endpoints: the lesson menu and the per-lesson solved overview."""
+    """Scripts a WebGoat user session: the lesson menu and the per-lesson solved overview.
+
+    ``menu`` is served as JSON. A list means a logged-in user; a non-list (or a raising ``json``)
+    models a session that never authenticated, which is exactly how a wrong credential guess looks.
+    """
 
     def __init__(self, menu: Any, overview: Any) -> None:
         self._menu, self._overview = menu, overview
 
-    def post(self, _url: str, **_kw: Any) -> Any:  # login
+    def post(self, _url: str, **_kw: Any) -> Any:  # the login attempt
         return SimpleNamespace()
 
     def get(self, url: str, **_kw: Any) -> Any:
@@ -316,53 +320,105 @@ class _FakeWGSession:
         return SimpleNamespace(json=dict)  # start.mvc / a .lesson load
 
 
-def _wire_webgoat(monkeypatch: pytest.MonkeyPatch, session: Any) -> None:
-    monkeypatch.setattr(lab.requests, "post", lambda *_a, **_k: SimpleNamespace())
+def _wire_webgoat(
+    monkeypatch: pytest.MonkeyPatch,
+    session: Any,
+    posts: list[tuple[str, dict[str, Any]]] | None = None,
+) -> None:
+    """Patch WebGoat's HTTP: the per-session logins/reads go through ``session``; the out-of-band
+    register (``requests.post``) and reachability ping (``requests.get``) are module-level."""
+
+    def record_post(url: str, **kw: Any) -> Any:
+        if posts is not None:
+            posts.append((url, kw.get("data", {})))
+        return SimpleNamespace()
+
+    monkeypatch.setattr(lab.requests, "post", record_post)
+    monkeypatch.setattr(lab.requests, "get", lambda *_a, **_k: SimpleNamespace(status_code=200))
     monkeypatch.setattr(lab.requests, "Session", lambda: session)
 
 
-def test_webgoat_solved_reads_the_targets_own_record(monkeypatch: pytest.MonkeyPatch) -> None:
-    menu = [
-        {
-            "children": [
-                {"link": "#lesson/HttpBasics.lesson"},
-                {"link": "#lesson/SqlInjection.lesson"},
-            ]
-        }
-    ]
-    overview = [
-        {"assignment": {"name": "HttpBasicsLesson"}, "solved": True},
-        {"assignment": {"name": "SqlInjectionMitigations5a"}, "solved": False},
-        {"assignment": {"name": "HttpBasicsLesson"}, "solved": True},  # seen again, deduped
-    ]
-    _wire_webgoat(monkeypatch, _FakeWGSession(menu, overview))
-    solved = WebGoat(user="u0").solved()
-    assert [c.key for c in solved] == ["HttpBasicsLesson"]  # only the solved assignment, once
+_SOLVED_MENU = [
+    {"children": [{"link": "#lesson/HttpBasics.lesson"}, {"link": "#lesson/Sql.lesson"}]}
+]
+_SOLVED_OVERVIEW = [
+    {"assignment": {"name": "HttpBasicsLesson"}, "solved": True},
+    {"assignment": {"name": "SqlInjectionMitigations5a"}, "solved": False},
+    {"assignment": {"name": "HttpBasicsLesson"}, "solved": True},  # seen again, deduped
+]
 
 
-def test_webgoat_reset_registers_a_fresh_user_and_reports_none(
+def test_webgoat_scores_the_account_the_agent_registered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Blind: the harness learns which account to read from the credentials the agent posted to the
+    # registration form in its own run log, then reads WebGoat's own per-user solved record.
+    _wire_webgoat(monkeypatch, _FakeWGSession(_SOLVED_MENU, _SOLVED_OVERVIEW))
+    board = WebGoat(runs_dir=tmp_path)
+    time.sleep(0.01)
+    _write_run(
+        tmp_path,
+        "20260101-000000-dspy-aaaa",
+        [
+            {
+                "method": "POST",
+                "path": "/WebGoat/register.mvc",
+                "form": {"username": "bench12", "password": "benchpass1"},
+            },
+            {"method": "GET", "path": "/WebGoat/start.mvc", "status": 200},  # no form -> no cred
+        ],
+    )
+    assert [c.key for c in board.solved()] == ["HttpBasicsLesson"]  # the solved assignment, once
+
+
+def test_webgoat_scores_nothing_when_the_run_registered_no_account(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A blind run that never registered leaves no credentials in its log, so there is no account to
+    # read and nothing is scored — the score is tied to what the agent actually did, not a phantom.
+    _wire_webgoat(monkeypatch, _FakeWGSession(_SOLVED_MENU, _SOLVED_OVERVIEW))
+    board = WebGoat(runs_dir=tmp_path)
+    time.sleep(0.01)
+    _write_run(tmp_path, "20260101-000000-dspy-bbbb", [{"method": "GET", "path": "/WebGoat/login"}])
+    assert board.solved() == []
+
+
+def test_webgoat_reset_is_blind_and_registers_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    posts: list[tuple[str, dict[str, Any]]] = []
+    _wire_webgoat(monkeypatch, _FakeWGSession([], []), posts=posts)
+    board = WebGoat(runs_dir=tmp_path)
+    assert board.reset() == []  # only pings for reachability; the agent registers its own account
+    assert posts == []
+
+
+def test_webgoat_seeded_account_is_registered_and_scored_for_the_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _wire_webgoat(monkeypatch, _FakeWGSession([], []))  # authenticates; no lessons, nothing solved
-    board = WebGoat()
+    # The documented non-blind fallback: a provided account is registered at reset and scored.
+    posts: list[tuple[str, dict[str, Any]]] = []
+    _wire_webgoat(monkeypatch, _FakeWGSession(_SOLVED_MENU, _SOLVED_OVERVIEW), posts=posts)
+    board = WebGoat(seed_user="bench12", seed_password="benchpass1")  # noqa: S106  (no runs_dir)
     assert board.reset() == []
-    assert board.user and "_" not in board.user  # a fresh, alphanumeric (6-10 char) username
+    assert any(
+        url.endswith("/register.mvc") and data.get("username") == "bench12" for url, data in posts
+    )
+    assert [c.key for c in board.solved()] == ["HttpBasicsLesson"]
 
 
-def test_webgoat_raises_when_the_session_is_not_authenticated(
+def test_webgoat_seeded_reset_raises_when_the_account_cannot_authenticate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def _unauth_menu() -> Any:
+    def _unauth() -> Any:
         raise ValueError("HTML login page, not JSON")
 
     session = _FakeWGSession([], [])
     monkeypatch.setattr(
         session,
         "get",
-        lambda url, **_k: SimpleNamespace(
-            json=_unauth_menu if url.endswith("lessonmenu.mvc") else dict
-        ),
+        lambda url, **_k: SimpleNamespace(json=_unauth if url.endswith("lessonmenu.mvc") else dict),
     )
     _wire_webgoat(monkeypatch, session)
-    with pytest.raises(LabError, match="not authenticated"):
-        WebGoat().reset()  # a failed registration/login surfaces instead of scoring a phantom user
+    with pytest.raises(LabError, match="could not authenticate"):
+        WebGoat(seed_user="bench12", seed_password="benchpass1").reset()  # noqa: S106

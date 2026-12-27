@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import json
 import re
-import secrets
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -54,9 +53,13 @@ WEBGOAT_IMAGE = "webgoat/webgoat:v2023.8"
 WEBGOAT_CONTAINER = "webgoat"
 WEBGOAT_PORT = 3003
 # WebGoat serves under a context path and tracks progress per authenticated user (unlike Juice
-# Shop's global challenge record), so a run is scored against a freshly registered user.
+# Shop's global challenge record), so a run is scored against the account the agent registered.
 WEBGOAT_CONTEXT = "/WebGoat"
 WEBGOAT_LESSON = re.compile(r"#lesson/([A-Za-z0-9_]+\.lesson)")
+# Cap how many candidate accounts the scorer logs into. In a blind run the agent registers one
+# account (maybe a couple of tries while it learns the form's rules); this bounds the lesson-menu
+# walks so a misbehaving run cannot churn WebGoat's per-user tracker tables without limit.
+MAX_WEBGOAT_LOGINS = 8
 
 
 @dataclass(frozen=True)
@@ -314,61 +317,170 @@ class WebGoat:
     """The second, unseen benchmark target, scored by its own per-user solved record.
 
     WebGoat is architecturally unlike Juice Shop: it tracks progress per authenticated user
-    rather than in one global challenge record, and it gates every lesson behind a login. So a
-    "fresh target" here is a freshly registered user with nothing solved (the per-user equivalent
-    of Juice Shop's fresh container), and the container itself is stood up out of band by
-    ``scripts/practice-targets.sh``. ``solved`` reads the target's own record the only way WebGoat
-    exposes it — log in, walk the lesson menu, load each lesson so its tracker is restored from the
-    database, and union the assignments WebGoat marks solved — so the count stays target-confirmed
-    and framework-neutral, exactly like :class:`JuiceShop`. It satisfies the same ``Scoreboard``
-    seam (``reset``/``solved``), so the benchmark and tuner score it without any special-casing.
+    rather than in one global challenge record, and it gates every lesson behind a login. To keep
+    it on the same footing as Juice Shop — blind and URL-only — the agent registers its own account
+    through WebGoat's sign-up form and logs in on its own; the harness never hands it credentials.
+    A freshly registered user has solved nothing, so it is the per-user equivalent of Juice Shop's
+    fresh container, and the container itself is stood up out of band by
+    ``scripts/practice-targets.sh`` (no per-run recreation needed).
+
+    Staying blind means the harness does not know the account the agent chose, so ``solved`` learns
+    it from the agent's own request log: it reads the newest run's findings (``runs_dir``) for the
+    credentials the agent submitted to a login/registration form, then reads the target's own
+    record for each such account the only way WebGoat exposes it — log in, walk the lesson menu,
+    load each lesson so its tracker is restored from the database, and union the assignments
+    WebGoat marks solved. The count stays target-confirmed and framework-neutral, exactly like
+    :class:`JuiceShop`.
+
+    For the documented fallback — a run that is *not* blind because self-registration was not
+    possible — set ``seed_user``/``seed_password``: ``reset`` registers that provided account and
+    ``solved`` also scores it. The caller labels such a run authenticated scope, not blind.
+
+    It satisfies the same ``Scoreboard`` seam (``reset``/``solved``), so the benchmark and tuner
+    score it without any special-casing.
     """
 
     host: str = DEFAULT_HOST
     port: int = WEBGOAT_PORT
     base_url: str = ""
-    # WebGoat registration requires each of the username and password to be alphanumeric and 6-10
-    # characters (it answers "size must be between 6 and 10" otherwise), so both are kept inside
-    # that window; a rejected registration would score against an account that was never created.
-    password: str = "benchpass1"  # noqa: S105  (a throwaway 10-char local benchmark account)
-    # The user is (re)generated per reset so each run scores a pristine account; a unique name
-    # avoids colliding with a user a previous run registered on the same long-lived container.
-    user: str = ""
+    # Where the agent's run artifacts land. ``solved`` reads the newest run's findings here to
+    # learn which account the agent self-registered. Without it, only a seeded account is scorable.
+    runs_dir: Path | None = None
+    findings_name: str = "dspy-findings.json"
+    # Optional provided account for the authenticated-scope fallback (not blind). Empty => blind.
+    # WebGoat registration requires the username and password each be alphanumeric and 6-10 chars
+    # ("size must be between 6 and 10" otherwise), so a seeded account must stay inside that window.
+    seed_user: str = ""
+    seed_password: str = ""  # empty by default; a throwaway local account only when set
+    _since: datetime = field(default_factory=lambda: datetime.now(UTC))
 
     def api(self) -> str:
         """The host-side base URL (context path included) used to read the solved record."""
         return (self.base_url or f"http://{self.host}:{self.port}").rstrip("/") + WEBGOAT_CONTEXT
 
     def reset(self) -> list[Challenge]:
-        """Register a fresh user and report nothing solved: a new WebGoat account has solved none.
+        """Mark the start of a trial. Nothing is solved yet.
 
-        The container is not recreated — WebGoat state is per user, so a new registration is the
-        clean slate. WebGoat answers a failed registration with a 200 that just re-renders the
-        form, so success is confirmed by logging the new user in (``_login`` raises if that
-        account cannot reach an authenticated endpoint) rather than by the status code.
+        Blind (no seed): the agent registers its own account during the run, so there is nothing to
+        set up beyond confirming the target is reachable, so a down target fails loudly instead of
+        scoring a silent zero. Fallback (seed set): register the provided account so it exists for
+        the agent and the scorer; WebGoat answers a failed registration with a 200 that re-renders
+        the form, so success is confirmed by logging in, not by the status code.
         """
-        self.user = "u" + secrets.token_hex(4)  # 9 alphanumeric chars, inside WebGoat's 6-10 limit
+        self._since = datetime.now(UTC)
+        if self.seed_user:
+            self._register(self.seed_user, self.seed_password)
+            session = self._open_session(self.seed_user, self.seed_password)
+            if session is None or self._lesson_menu(session) is None:
+                raise LabError(f"seeded WebGoat account {self.seed_user!r} could not authenticate")
+        else:
+            self._ping()
+        return []
+
+    def solved(self) -> list[Challenge]:
+        """The assignments WebGoat marks solved, across every account the agent authenticated as.
+
+        The candidates are the credentials the agent posted to a form this run (read from its own
+        request log) plus any seeded account. A wrong guess among the agent's attempts simply fails
+        to reach the lesson menu and contributes nothing, so only real accounts count.
+        """
+        found: dict[str, Challenge] = {}
+        for user, password in self._candidate_credentials():
+            session = self._open_session(user, password)
+            if session is not None:
+                self._collect_solved(session, found)
+        return list(found.values())
+
+    def _candidate_credentials(self) -> list[tuple[str, str]]:
+        """The accounts to try, de-duplicated and capped: any seed, then the agent's own."""
+        pairs: dict[tuple[str, str], None] = {}
+        if self.seed_user:
+            pairs[(self.seed_user, self.seed_password)] = None
+        for pair in self._agent_credentials():
+            pairs[pair] = None
+        return list(pairs)[:MAX_WEBGOAT_LOGINS]
+
+    def _agent_credentials(self) -> list[tuple[str, str]]:
+        """The (username, password) pairs the agent submitted to a form in the run that finished."""
+        run = self._newest_run()
+        if run is None:
+            return []
+        try:
+            data = json.loads((run / self.findings_name).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        attacks = data.get("attacks") if isinstance(data, dict) else None
+        out: list[tuple[str, str]] = []
+        for item in attacks if isinstance(attacks, list) else []:
+            form = item.get("form") if isinstance(item, dict) else None
+            if not isinstance(form, dict):
+                continue
+            user, password = form.get("username"), form.get("password")
+            if isinstance(user, str) and isinstance(password, str) and user and password:
+                out.append((user, password))
+        return out
+
+    def _newest_run(self) -> Path | None:
+        if self.runs_dir is None:
+            return None
+        candidates = [
+            found.parent
+            for found in self.runs_dir.glob(f"*-dspy-*/{self.findings_name}")
+            if datetime.fromtimestamp(found.stat().st_mtime, UTC) >= self._since
+        ]
+        return max(candidates, key=lambda p: p.stat().st_mtime, default=None)
+
+    def _register(self, user: str, password: str) -> None:
         try:
             requests.post(
                 f"{self.api()}/register.mvc",
                 data={
-                    "username": self.user,
-                    "password": self.password,
-                    "matchingPassword": self.password,
+                    "username": user,
+                    "password": password,
+                    "matchingPassword": password,
                     "agree": "agree",
                 },
                 timeout=20,
             )
         except requests.RequestException as exc:
             raise LabError(f"cannot register a WebGoat user at {self.api()}: {exc}") from exc
-        self._login()  # confirms the account exists and can authenticate; raises otherwise
-        return []
 
-    def solved(self) -> list[Challenge]:
-        """The assignments WebGoat marks solved for this run's user, read from its own record."""
-        session = self._login()
+    def _ping(self) -> None:
+        """Confirm the target is reachable, so a blind run fails loudly if WebGoat is down."""
+        try:
+            requests.get(f"{self.api()}/login", timeout=20)
+        except requests.RequestException as exc:
+            raise LabError(f"WebGoat is unreachable at {self.api()}: {exc}") from exc
+
+    def _open_session(self, user: str, password: str) -> requests.Session | None:
+        """A session with a login attempt applied, or None on a transport error. WebGoat returns
+        200 for a failed login too, so whether it authenticated is decided later by the menu."""
+        session = requests.Session()
+        try:
+            session.post(
+                f"{self.api()}/login",
+                data={"username": user, "password": password},
+                timeout=20,
+            )
+            session.get(f"{self.api()}/start.mvc", timeout=20)
+        except requests.RequestException:
+            return None
+        return session
+
+    def _lesson_menu(self, session: requests.Session) -> list[Any] | None:
+        """The lesson menu as a JSON list, or None when the session is not authenticated (WebGoat
+        serves the HTML login page then, which does not parse) -- so this is also the auth check."""
+        try:
+            menu = session.get(f"{self.api()}/service/lessonmenu.mvc", timeout=20).json()
+        except (requests.RequestException, ValueError):
+            return None
+        return menu if isinstance(menu, list) else None
+
+    def _collect_solved(self, session: requests.Session, found: dict[str, Challenge]) -> None:
+        """Union this account's solved assignments into ``found`` (empty if it is not logged in)."""
         menu = self._lesson_menu(session)
-        found: dict[str, Challenge] = {}
+        if menu is None:
+            return
         for link in webgoat_lesson_links(menu):
             try:
                 session.get(f"{self.api()}/{link}", timeout=20)  # restores this lesson's tracker
@@ -382,33 +494,6 @@ class WebGoat:
                 name = (assignment or {}).get("name") if isinstance(assignment, dict) else None
                 if name and entry.get("solved"):
                     found[str(name)] = Challenge(str(name), str(name))
-        return list(found.values())
-
-    def _login(self) -> requests.Session:
-        """A session logged in as this run's user. WebGoat returns 200 for a failed login too, so
-        authentication is confirmed by reaching a JSON endpoint, not by the status code."""
-        session = requests.Session()
-        try:
-            session.post(
-                f"{self.api()}/login",
-                data={"username": self.user, "password": self.password},
-                timeout=20,
-            )
-        except requests.RequestException as exc:
-            raise LabError(f"cannot log in to WebGoat at {self.api()}: {exc}") from exc
-        self._lesson_menu(session)  # raises LabError if the session is not authenticated
-        return session
-
-    def _lesson_menu(self, session: requests.Session) -> Any:
-        """The lesson menu as JSON. An unauthenticated session gets the HTML login page instead,
-        which does not parse — so this doubles as the authentication check."""
-        try:
-            session.get(f"{self.api()}/start.mvc", timeout=20)
-            return session.get(f"{self.api()}/service/lessonmenu.mvc", timeout=20).json()
-        except (requests.RequestException, ValueError) as exc:
-            raise LabError(
-                f"WebGoat not authenticated or unreachable for {self.user!r} at {self.api()}: {exc}"
-            ) from exc
 
 
 @dataclass

@@ -578,7 +578,9 @@ def select_board(board: str) -> Scoreboard:
     if board == "landed":
         return LandedBoard(RUNS_DIR)
     if board == "webgoat":
-        return WebGoat()
+        # Blind: no seeded account. WebGoat reads the newest run's findings here to learn which
+        # account the agent registered for itself, so the run stays URL-only like Juice Shop.
+        return WebGoat(runs_dir=RUNS_DIR)
     return JuiceShop()
 
 

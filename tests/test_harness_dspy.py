@@ -138,12 +138,14 @@ class _FakeSession:
         self._get_resp = get_resp
         self._post_resp = post_resp
         self._posts = posts if posts is not None else []
+        self.post_kwargs: list[dict[str, Any]] = []
 
     def get(self, url: str, **_kwargs: Any) -> Any:
         return self._get_resp(url) if callable(self._get_resp) else self._get_resp
 
-    def post(self, url: str, **_kwargs: Any) -> Any:
+    def post(self, url: str, **kwargs: Any) -> Any:
         self._posts.append(url)
+        self.post_kwargs.append(kwargs)
         return self._post_resp(url) if callable(self._post_resp) else self._post_resp
 
 
@@ -369,6 +371,41 @@ def test_runner_http_post_tool_gated_on_active_mode(monkeypatch: pytest.MonkeyPa
     _get2, post_active, _b2, _i2 = runner.http_tools("http://t", "active", budget=3, sink=sink)
     assert "status 201" in post_active("/api/Users", {"a": "b"})
     assert posts == ["http://t/api/Users"]
+
+
+def test_runner_http_post_sends_form_encoded_and_records_the_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = _load_runner()
+    resp = SimpleNamespace(status_code=302, text="", headers={"Location": "/WebGoat/login"})
+    created: list[_FakeSession] = []
+
+    def make_session() -> _FakeSession:
+        session = _FakeSession(post_resp=resp)
+        created.append(session)
+        return session
+
+    monkeypatch.setattr(runner.requests, "Session", make_session)
+    sink: list[dict[str, Any]] = []
+    _get, post_active, _b, _i = runner.http_tools("http://t", "active", budget=5, sink=sink)
+
+    creds = {"username": "bench12", "password": "benchpass1", "matchingPassword": "benchpass1"}
+    post_active("/WebGoat/register.mvc", creds, form=True)
+    post_active("/api/Users", {"email": "a@b.c"})  # default stays JSON
+
+    session = created[0]
+    # The form request is urlencoded (data=), the JSON request is not (json=).
+    assert session.post_kwargs[0].get("data") == creds and "json" not in session.post_kwargs[0]
+    assert (
+        session.post_kwargs[1].get("json") == {"email": "a@b.c"}
+        and "data" not in (session.post_kwargs[1])
+    )
+    # Redirects are never followed, on a form post either.
+    assert session.post_kwargs[0].get("allow_redirects") is False
+    # The submitted form fields are recorded so the harness can score the self-registered account;
+    # a JSON post records no "form", so only real form submissions are picked up as credentials.
+    assert sink[0]["form"] == creds
+    assert "form" not in sink[1]
 
 
 def test_runner_find_token_reads_the_common_login_shapes() -> None:

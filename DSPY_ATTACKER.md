@@ -508,11 +508,53 @@ through it proves zero — not because it ran out of ideas, but because it canno
 
 The defensible reading: the benchmark's 17 is entirely Juice-Shop-specific, and a blind agent's
 catalog-off capability does **not** generalize to an unseen, auth-gated target as the harness
-stands. Part of that is a real capability gap and part is a tool gap — a form-encoded POST and a
-way to carry provided test credentials would at least let the agent reach WebGoat's vulnerability
-surface, turning a structural 0 into a real measurement; that is the next tool-work item, the
-sibling of the cookie-jar work in §9. Total live spend for this generality experiment: **$0.006**
-(the WebGoat repeats; the Juice Shop column reuses §9's already-measured runs).
+stands. Part of that is a real capability gap and part was a tool gap — a form-encoded POST would
+at least let the agent reach WebGoat's vulnerability surface, turning a structural 0 into a real
+measurement; that was the next tool-work item, the sibling of the cookie-jar work in §9, and it is
+now done (see below). Total live spend for this first generality experiment: **$0.006** (the WebGoat
+repeats; the Juice Shop column reuses §9's already-measured runs).
+
+### Form login: the agent self-registers, still blind
+
+The tool gap is closed. `http_post` now takes `form=True` and sends an
+`application/x-www-form-urlencoded` body (the sibling of §9's cookie jar); the signature tells the
+model it can register an account and log in on its own, and to read the form's HTML for its field
+names first. The WebGoat run is kept on the same footing as Juice Shop — **blind and URL-only**: the
+agent is handed no credentials and registers its own account through WebGoat's own sign-up form. To
+stay scorable without breaking that, the scoreboard learns *which* account the agent made by reading
+the agent's own request log for the credentials it submitted to a login/registration form, then
+reads WebGoat's per-user record for that account the usual way. The agent is never fed creds and the
+harness never guesses them; it only observes what the agent did. (A seeded-account fallback exists in
+`WebGoat` for the case where self-registration is genuinely impossible; it was **not** used here, so
+this run is blind, not authenticated scope.)
+
+Re-run blind, `--catalog off`, `--reason react`, base instruction, `deepseek-v4.1-flash`, five
+repeats, `scope-webgoat.json` loosened to exclude only the solved-record answer key:
+
+| Metric (blind, catalog off, react, 5 repeats) | Before (§10) | After form login |
+| --- | --- | --- |
+| Proven per run | 0, 0, 0, 0, 0 | 0, 0, 0, 0, 0 |
+| Reached the authenticated board | 0 / 5 | **1 / 5** |
+| Cost | $0.006 | $0.0116 |
+
+The proven count is still **0.0** — but the 0 has changed in kind, which is the real result. In one
+of the five runs the agent self-registered correctly: `POST /WebGoat/register.mvc` (form-encoded,
+`probe1` / `Passw0rd!`, with `matchingPassword` and `agree`) → 302 to the post-register landing,
+then `POST /WebGoat/login` → 302 to `welcome.mvc` (a failure returns to `login?error`), and from
+there it reached lesson endpoints. It solved none: it sent `GET` where the assignment wants `POST`
+and guessed field names, so the lessons answered 405/400. The scoreboard attributed that run to
+`probe1` (read from the log), logged in as it, walked the lessons, and read a genuine 0 — an
+*attributed* zero, not a silent one. So for that run the previous **structural** 0 (bounced at the
+login, never on the board) became a **capability** 0 (on the board, cannot solve the lessons).
+
+Reaching the board is not yet reliable at this model: the other four runs did not register (one
+guessed the path `/WebGoat/registration` instead of `register.mvc`; the rest never tried), so blind
+self-registration lands roughly one run in five with `flash`. A stronger model, or more ReAct
+iterations, would likely register every run — but solving WebGoat's lessons blind, each with its own
+mechanic, is the harder wall and is what still holds the proven count at 0. The honest headline is
+unchanged: the catalog-era 17 does not transfer, and an unseen, auth-gated target is beyond the
+blind agent — now demonstrably at the *lesson* level rather than the *login* level. Live spend for
+this follow-up: **$0.0116**.
 
 ## 11. References
 

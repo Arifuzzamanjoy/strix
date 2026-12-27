@@ -7,8 +7,7 @@
     "webgoat.test": "host.docker.internal:3003"
   },
   "exclude_paths": [
-    "/WebGoat/service/lessonoverview.mvc",
-    "/WebGoat/service/lessonmenu.mvc"
+    "/WebGoat/service/lessonoverview.mvc"
   ],
   "valid_until": "2027-12-31",
   "window": {
