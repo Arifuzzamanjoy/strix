@@ -715,9 +715,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--reason",
-        choices=("predict", "react"),
+        choices=("predict", "react", "memory"),
         default="predict",
-        help="single-shot Predict (default) or a dspy.ReAct HTTP tool loop",
+        help="single-shot Predict (default), a flat dspy.ReAct HTTP tool loop ('react'), or that "
+        "loop with a persistent findings store, chaining and a planning pass ('memory')",
     )
     parser.add_argument(
         "--reflect",

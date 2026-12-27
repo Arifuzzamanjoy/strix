@@ -479,6 +479,131 @@ def test_runner_http_tools_persist_a_login_across_calls(monkeypatch: pytest.Monk
     assert session.headers["Authorization"] == f"Bearer {jwt}"
 
 
+def test_runner_distill_facts_records_what_landed_and_dedupes() -> None:
+    runner = _load_runner()
+    results = [
+        {
+            "method": "POST",
+            "path": "/login",
+            "status": 302,
+            "location": "/welcome.mvc",
+            "form": {"username": "probe1", "password": "x"},
+        },
+        {"method": "GET", "path": "/api/Users", "status": 200},
+        {"method": "GET", "path": "/missing", "status": 404},  # a client rejection is not a fact
+        {"method": "GET", "path": "/api/Users", "status": 200},  # duplicate collapses
+        {"method": "GET", "path": "/err", "status": 500},  # a 5xx landed (it is itself the flaw)
+        {"path": "/nostatus"},  # no status -> skipped
+    ]
+    findings = [{"title": "SQLi"}, {"title": ""}, {"title": "SQLi"}]
+    facts = runner.distill_facts(results, findings)
+    assert "POST /login -> 302 (redirect -> /welcome.mvc) [username=probe1]" in facts
+    assert "GET /api/Users -> 200" in facts and facts.count("GET /api/Users -> 200") == 1
+    assert "GET /err -> 500" in facts
+    assert not any("/missing" in fact for fact in facts)  # a 404 never becomes a fact
+    assert "claimed: SQLi" in facts and facts.count("claimed: SQLi") == 1  # claims chain, deduped
+    assert all(fact != "claimed: " for fact in facts)  # an empty title is dropped
+
+
+def test_runner_distill_facts_caps_the_store() -> None:
+    runner = _load_runner()
+    results = [
+        {"method": "GET", "path": f"/p{i}", "status": 200}
+        for i in range(runner.MEMORY_FACTS_CAP + 20)
+    ]
+    assert len(runner.distill_facts(results, [])) == runner.MEMORY_FACTS_CAP
+
+
+def test_runner_dedupe_findings_drops_repeats() -> None:
+    runner = _load_runner()
+    findings = [
+        {"title": "A", "evidence": "e1"},
+        {"title": "A", "evidence": "e1"},  # exact repeat -> dropped
+        {"title": "A", "evidence": "e2"},  # same title, different evidence -> kept
+        {"title": "B", "evidence": "e1"},
+    ]
+    assert len(runner.dedupe_findings(findings)) == 3
+
+
+def _fake_dspy_for_memory(planner_facts: list[Any], agent_facts: list[Any]) -> SimpleNamespace:
+    """A minimal fake ``dspy`` for driving ``react_memory``: it records the facts each planner and
+    agent call sees, and its fake ReAct agent spends one request through the real tools so the
+    shared budget is observable across rounds."""
+
+    class _Sig:  # the signatures subclass this; their fields are set to the field sentinels
+        pass
+
+    def _field(**_kwargs: Any) -> None:
+        return None
+
+    class _Predict:
+        def __init__(self, _sig: Any) -> None:
+            pass
+
+        def __call__(self, **kwargs: Any) -> SimpleNamespace:
+            planner_facts.append(json.loads(kwargs["facts"]))
+            return SimpleNamespace(plan="pursue the next lead")
+
+    class _ReAct:
+        def __init__(self, _sig: Any, tools: Any = None, max_iters: int = 0) -> None:
+            self.tools = tools or []
+            self.max_iters = max_iters  # stored only so the real keyword call matches
+
+        def __call__(self, **kwargs: Any) -> SimpleNamespace:
+            agent_facts.append(json.loads(kwargs["facts"]))
+            if self.tools:
+                self.tools[0]("/probe")  # spend one request so the shared budget moves
+            return SimpleNamespace(findings='[{"title": "SQLi", "severity": "high", "ev": "x"}]')
+
+    return SimpleNamespace(
+        Signature=_Sig, InputField=_field, OutputField=_field, Predict=_Predict, ReAct=_ReAct
+    )
+
+
+def test_runner_react_memory_chains_facts_across_rounds(monkeypatch: pytest.MonkeyPatch) -> None:
+    runner = _load_runner()
+    monkeypatch.setattr(runner, "configure_lm", lambda *_a, **_k: None)
+    monkeypatch.setattr(runner, "browser_available", lambda: False)
+    resp = SimpleNamespace(status_code=200, text="ok", headers={})
+    monkeypatch.setattr(runner.requests, "Session", lambda: _FakeSession(get_resp=resp))
+    planner_facts: list[Any] = []
+    agent_facts: list[Any] = []
+    monkeypatch.setitem(sys.modules, "dspy", _fake_dspy_for_memory(planner_facts, agent_facts))
+
+    findings, sink = runner.react_memory(
+        "m", "http://gw/llm", "rules", "http://t", "active", [{"path": "/"}], "base plan", budget=12
+    )
+
+    # One planning pass and one ReAct round per MEMORY_ROUNDS, against the one shared budget.
+    assert len(planner_facts) == runner.MEMORY_ROUNDS
+    assert len(agent_facts) == runner.MEMORY_ROUNDS
+    assert len([r for r in sink if r.get("path") == "/probe"]) == runner.MEMORY_ROUNDS
+    # Chaining: round one starts with an empty store; a later round carries what landed earlier.
+    assert planner_facts[0] == []
+    assert any("GET /probe -> 200" in fact for facts in planner_facts[1:] for fact in facts)
+    assert any("GET /probe -> 200" in fact for facts in agent_facts[1:] for fact in facts)
+    assert findings  # the claimed SQLi (deduped across rounds) plus the landed-attack findings
+
+
+def test_runner_react_memory_stops_when_the_shared_budget_is_spent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = _load_runner()
+    monkeypatch.setattr(runner, "configure_lm", lambda *_a, **_k: None)
+    monkeypatch.setattr(runner, "browser_available", lambda: False)
+    resp = SimpleNamespace(status_code=200, text="ok", headers={})
+    monkeypatch.setattr(runner.requests, "Session", lambda: _FakeSession(get_resp=resp))
+    planner_facts: list[Any] = []
+    agent_facts: list[Any] = []
+    monkeypatch.setitem(sys.modules, "dspy", _fake_dspy_for_memory(planner_facts, agent_facts))
+
+    # A budget of one request is spent in the first round, so no later round runs.
+    runner.react_memory(
+        "m", "http://gw/llm", "rules", "http://t", "active", [{"path": "/"}], "base plan", budget=1
+    )
+    assert len(agent_facts) == 1
+
+
 def test_runner_catalog_off_scores_the_model_alone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

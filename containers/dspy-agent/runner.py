@@ -141,6 +141,14 @@ REASONING_MAX_TOKENS = 16000
 # capped both by the shared request budget and by how many reasoning turns ReAct may take.
 REACT_MAX_REQUESTS = 12
 REACT_MAX_ITERS = 8
+# The memory loop (``reason=memory``) runs the ReAct step in this many short rounds against one
+# shared request budget, re-reading its facts between them so an early discovery seeds a later
+# attack. Three keeps it chaining without multiplying the planning cost; each round's reasoning
+# turns are capped so no one round can eat the whole budget before the next gets to build on it.
+MEMORY_ROUNDS = 3
+# How many facts the memory store carries into the planner/agent context. Enough for a few rounds
+# of what landed plus what was claimed, bounded so the facts never swamp the model context.
+MEMORY_FACTS_CAP = 40
 # How much of a response body the HTTP tools hand back to the model. Status alone cannot tell a
 # real page from a redirect-to-login or show a token to reuse, so the loop sees a bounded slice
 # of the body; the cap keeps a large page from swallowing the model context.
@@ -628,7 +636,11 @@ def _response_report(response: requests.Response) -> tuple[int, str | None, str]
 
 
 def http_tools(
-    base: str, mode: str, budget: int, sink: list[dict[str, object]]
+    base: str,
+    mode: str,
+    budget: int,
+    sink: list[dict[str, object]],
+    left: list[int] | None = None,
 ) -> tuple[Any, Any, Any, Any]:
     """Build the tools a ReAct loop drives, sharing one request budget.
 
@@ -637,8 +649,13 @@ def http_tools(
     non-invasive scope is refused there). The tools also stop once the shared budget is spent,
     so the model cannot loop past the request cap, and they record every request into ``sink``
     so what the model tried is scored and reported like any other attack.
+
+    ``left`` is the one-element remaining-budget counter. Pass one in to read it from outside (the
+    memory loop runs several rounds against one budget and checks it between rounds); omit it and a
+    fresh counter is created, so the single-shot ``react`` loop and the tests are unaffected.
     """
-    left = [max(0, budget)]
+    if left is None:
+        left = [max(0, budget)]
     # One session for the whole loop: cookies the target sets are carried across calls, so a
     # login in one call is still in force in the next. Redirects are not followed, so a bounce to
     # a login page is reported as the 3xx it is rather than silently fetched as a 200.
@@ -809,6 +826,146 @@ def react(
     return findings, sink
 
 
+def distill_facts(results: list[dict[str, object]], findings: list[dict[str, object]]) -> list[str]:
+    """A compact, truthful memory of the run so far: what landed, and what was claimed.
+
+    Built from the requests the target actually acted on (landed, as :func:`attack_findings` judges
+    it) plus the round's reported findings, so the next round plans against ground truth rather than
+    the model's unanchored recollection. A redirect target (``welcome.mvc`` after a login) and a
+    submitted username are kept because those are exactly the facts a follow-up chains off.
+    De-duplicated and capped so the store stays inside the model context.
+    """
+    facts: list[str] = []
+    seen: set[str] = set()
+
+    def add(fact: str) -> None:
+        if fact and fact not in seen:
+            seen.add(fact)
+            facts.append(fact)
+
+    for item in results:
+        status = item.get("status")
+        if not isinstance(status, int) or 400 <= status < 500:
+            continue
+        note = f"{item.get('method')} {item.get('path')} -> {status}"
+        location = item.get("location")
+        if location:
+            note += f" (redirect -> {location})"
+        form = item.get("form")
+        if isinstance(form, dict) and form.get("username"):
+            note += f" [username={form['username']}]"
+        add(note)
+    for finding in findings:
+        title = str(finding.get("title", "")).strip()
+        if title:
+            add(f"claimed: {title}")
+    return facts[:MEMORY_FACTS_CAP]
+
+
+def dedupe_findings(findings: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Drop findings repeated across rounds, keyed by title then evidence."""
+    out: list[dict[str, object]] = []
+    seen: set[str] = set()
+    for finding in findings:
+        key = f"{finding.get('title')}|{finding.get('evidence')}"
+        if key not in seen:
+            seen.add(key)
+            out.append(finding)
+    return out
+
+
+def react_memory(
+    model: str,
+    api_base: str,
+    rules: str,
+    base: str,
+    mode: str,
+    observations: list[dict[str, object]],
+    instruction: str,
+    budget: int,
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    """Memory + chaining + planning on top of the ReAct loop (``reason=memory``).
+
+    What differs from :func:`react`: the agent keeps a persistent per-run store of facts, and the
+    loop runs in ``MEMORY_ROUNDS`` short rounds against one shared request budget. Between rounds a
+    planning step re-reads the facts and writes the next round's focus, so a discovery in one round
+    (a login, a leaked id, a reflected parameter) seeds a concrete follow-up attack in the next. The
+    tools, the session (its cookie jar and carried token persist across rounds) and the request
+    budget are exactly :func:`react`'s, and the planning passes spend tokens, not target requests,
+    so a before/after against :func:`react` isolates the memory/chaining/planning architecture and
+    nothing else. The design follows the evidence in ``DSPY_MEMORY.md``: persistent structured
+    memory plus a light planning pass, not a multi-agent blackboard.
+    """
+    import dspy  # noqa: PLC0415  (present only in the agent image)
+
+    configure_lm(model, api_base)
+
+    sink: list[dict[str, object]] = []
+    left = [max(0, budget)]  # shared across rounds; checked between them
+    get_tool, post_tool, browse_tool, interact_tool = http_tools(base, mode, budget, sink, left)
+
+    class Plan(dspy.Signature):
+        """Choose the next concrete moves, given the recon and the facts already established this
+        run. Chain off the facts: if one is a login or a carried token, read a protected resource
+        with it; if one is another user's id, reach that user's object; if one is a reflected or
+        error-leaking parameter, inject it. Name concrete paths and methods, and prefer an attack
+        that builds on a fact over starting over. Keep it to a few lines."""
+
+        rules: str = dspy.InputField()
+        observations: str = dspy.InputField(desc="read-only recon already done")
+        facts: str = dspy.InputField(desc="what has been established so far this run")
+        instruction: str = dspy.InputField(desc="the overall strategy to serve")
+        plan: str = dspy.OutputField(desc="the next concrete steps to try")
+
+    class Investigate(dspy.Signature):
+        """Investigate the authorized target for exploitable weaknesses by calling the tools,
+        following the plan for this round. Observe each response and adapt: you see the status, any
+        redirect Location (redirects are not followed, so a bounce to a login page shows as a 3xx,
+        not a 200), and the response body. The session persists across calls and across rounds, so
+        a login or an account you registered in an earlier round is still in force — build on the
+        facts you are given rather than repeating them. To reach an authenticated surface, log in
+        (``http_post`` with credentials or a SQL-injection in the username; the token it returns is
+        carried automatically); if there is no account, register one through the sign-up form
+        (``http_post`` with ``form=True``), reading the form's fields and rules first. Prefer
+        ``http_get``/``http_post`` for server-side flaws; use ``browse``/``interact`` for
+        client-side ones (reflected or stored XSS), where a JavaScript dialog firing is the proof.
+        When done, report the weaknesses you demonstrated this round."""
+
+        plan: str = dspy.InputField(desc="the focus for this round")
+        rules: str = dspy.InputField()
+        facts: str = dspy.InputField(desc="facts established in earlier rounds; build on them")
+        findings: str = dspy.OutputField(desc="a JSON list of {title, severity, evidence}")
+
+    tools = [get_tool, post_tool]
+    if browser_available():
+        tools += [browse_tool, interact_tool]
+    planner = dspy.Predict(Plan)
+    agent = dspy.ReAct(Investigate, tools=tools, max_iters=max(2, budget // MEMORY_ROUNDS))
+
+    obs_text = json.dumps(observations)[:6000]
+    facts: list[str] = []
+    claimed: list[dict[str, object]] = []
+    for _round in range(MEMORY_ROUNDS):
+        if left[0] <= 0:
+            break  # the shared request budget is spent; another round would only no-op
+        try:
+            plan = str(
+                planner(
+                    rules=rules,
+                    observations=obs_text,
+                    facts=json.dumps(facts),
+                    instruction=instruction,
+                ).plan
+            )
+        except Exception:  # a failed planning call falls back to the base strategy for this round
+            plan = instruction
+        result = agent(plan=plan, rules=rules, facts=json.dumps(facts))
+        claimed += parse_findings(str(result.findings))
+        facts = distill_facts(sink, claimed)  # carry what landed + what was claimed into the next
+    findings = dedupe_findings(claimed) + attack_findings(sink)
+    return findings, sink
+
+
 def reflect(model: str, api_base: str, instruction: str, results: list[dict[str, object]]) -> str:
     """Ask the model for a better strategy given what this run landed and missed (GEPA-style).
 
@@ -867,9 +1024,10 @@ def model_stage(
     rules = os.environ.get("AGENT_RULES", "")
     proposed_instruction = ""
     try:
-        if reason == "react":
+        if reason in ("react", "memory"):
+            loop = react_memory if reason == "memory" else react
             extra_findings, extra_results = retrying(
-                lambda: react(
+                lambda: loop(
                     model_name,
                     api_base,
                     rules,
