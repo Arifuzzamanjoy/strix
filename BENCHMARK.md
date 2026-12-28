@@ -112,17 +112,21 @@ the same agent against the same target rather than whatever the registries serve
 the Juice Shop, WebGoat and DVWA images by digest (`harness/lab.py`, `scripts/juice-shop.sh`,
 `scripts/practice-targets.sh`), and the agent image's base by digest with Chromium from a
 `snapshot.debian.org` timestamp and exact `dspy` / `requests` / `playwright` versions
-(`containers/dspy-agent.Dockerfile`). The versions pinned there are the ones every published
-figure here was measured against. Changing them changes the agent, so re-measure the catalog
-floor in mock mode (no model call, no spend) before reporting anything against a new image.
+(`containers/dspy-agent.Dockerfile`). The versions pinned there are the ones the agent image on
+this machine carries today, not the ones every published figure was measured against: see the
+note below. Changing them changes the agent, so re-measure the catalog floor in mock mode
+(no model call, no spend) before reporting anything against a new image.
 Each grid records the image digests it actually used in `environment.json`.
 
-Results recorded before the Dockerfile was pinned name an earlier agent image id and will not
-match the pinned build's, because the pinned build adds the `debian_snapshot` and
-`chromium_version` labels and a label changes the id. The agent itself is the same: the
-`runner_sha256` label is identical in both, and the pinned base digest, Chromium build and
-`dspy` / `requests` / `playwright` versions are the ones the earlier image already carried.
-So those results stand, but they are matched to the pinned image by `runner_sha256`, not by id.
+**The 20-run DSPy figures quoted here predate the pinned image, and predate the current agent.**
+They were measured on `strix-dspy-agent@sha256:03df515f`, recorded in that grid's
+`environment.json`. That image carries `runner_sha256 bbdf7cae`, `dspy` 3.5.1 and `requests`
+2.34.2 on the same pinned Python base, and **no Chromium and no playwright at all**. The image
+built from the pinned Dockerfile carries a different agent (`runner_sha256 a6a5bcd3`) and does
+have the browser. So those rows describe an earlier, browser-less agent and cannot be reproduced
+from this Dockerfile; treat them as a historical floor and re-measure before quoting them against
+the pinned build. The Juice Shop and Cairn digests that grid recorded do still match what is
+pinned here, so only the DSPy arm is affected.
 
 Confirm the fence holds before any real run:
 
