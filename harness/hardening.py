@@ -31,6 +31,11 @@ for anything that must *not* outlive it.
 
 This module decides confinement only. It never decides what the container may reach: that is the
 fence's internal network and the gateway's allowlist, and nothing here can widen them.
+
+It also only covers the containers an adapter creates. Strix brings up its own sandbox through
+``harness/strix_entry.py``, which passes the scope's memory, CPU and pid caps and nothing from
+here, so a Strix run still has Docker's default capabilities, a writable root and root inside.
+That is a gap, recorded here rather than left to be inferred from the adapter.
 """
 
 from __future__ import annotations

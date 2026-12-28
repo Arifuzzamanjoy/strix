@@ -107,6 +107,23 @@ make dspy-image               # docker build -t strix-dspy-agent -f containers/d
 The image is ~1.5 GB (Python, DSPy, `requests` and a headless Chromium). Strix needs no image step,
 because it runs from this repo, and the `dspy` adapter refuses to start with a clear message if its image is absent.
 
+**Everything the benchmark pulls is pinned by digest or version**, so a rebuild in six months is
+the same agent against the same target rather than whatever the registries serve that day:
+the Juice Shop, WebGoat and DVWA images by digest (`harness/lab.py`, `scripts/juice-shop.sh`,
+`scripts/practice-targets.sh`), and the agent image's base by digest with Chromium from a
+`snapshot.debian.org` timestamp and exact `dspy` / `requests` / `playwright` versions
+(`containers/dspy-agent.Dockerfile`). The versions pinned there are the ones every published
+figure here was measured against. Changing them changes the agent, so re-measure the catalog
+floor in mock mode (no model call, no spend) before reporting anything against a new image.
+Each grid records the image digests it actually used in `environment.json`.
+
+Results recorded before the Dockerfile was pinned name an earlier agent image id and will not
+match the pinned build's, because the pinned build adds the `debian_snapshot` and
+`chromium_version` labels and a label changes the id. The agent itself is the same: the
+`runner_sha256` label is identical in both, and the pinned base digest, Chromium build and
+`dspy` / `requests` / `playwright` versions are the ones the earlier image already carried.
+So those results stand, but they are matched to the pinned image by `runner_sha256`, not by id.
+
 Confirm the fence holds before any real run:
 
 ```bash
@@ -133,6 +150,7 @@ cp scope-bench.example.json scope-bench.json
 | `budget_usd` | hard spend ceiling across all runs |
 | `margin_usd` | held back from the budget to absorb OpenRouter's usage-meter lag |
 | `min_cell_usd` | smallest budget worth starting a cell with; below it the grid stops (default `0.02`) |
+| `dspy_catalog` | `true` (default) runs the DSPy agent with its hand-written Juice Shop attack catalog, which proves a fixed floor; `false` scores the model's own attack choices. Recorded against every row and in `environment.json`, so a table always says which it was |
 | `fresh_target` | reset to a brand-new Juice Shop before each cell and auto-count solved challenges (default `true` in the example; see §7) |
 | `juice_port` | host port the target is published on (default `3001`) |
 | `juice_bind` | address that port is published on (default `172.17.0.1`, Docker's bridge gateway) |
@@ -173,6 +191,21 @@ above the scope's own `max_budget_usd`. So a single run can't spend more than th
 can still afford, and once too little is left it stops rather than starting another cell.
 The total stays within `budget_usd` even though the usage meter lags, give or take one
 model call's worth from the last run's own soft cap.
+
+**Clear the hour ledger before reproducing a published grid.** The scope's `max_hours_total`
+is spent across every run of an engagement and the tally in `.pentest-state/<engagement>.hours.json`
+is never reset. Once the hours left fall below `max_hours_per_run` the runner does not fail: it
+quietly gives the remaining cells a shorter deadline, and because the grid walks frameworks in
+the order they are listed, the shortening lands on whichever framework is listed last. So the
+same config can produce different results on a machine that has run the grid before. `make bench`
+now says how many cells the hours left will cover, and refuses outright when not even one cell
+could get its full run, naming the file to clear:
+
+```bash
+rm -f .pentest-state/bench.hours.json     # or the engagement your scope file names
+```
+
+Each grid records the ledger it ran under in `environment.json`, so a result can be checked.
 
 ## 7. Results
 
@@ -222,7 +255,7 @@ from a plain visit or static-file read rather than a crafted exploit, so a page 
 read as an exploit. The solved challenge names are saved to each `rows.jsonl` record, so a
 person can still audit exactly which flaws were proven.
 
-So the comparison is fair:
+What this scoring does control for:
 
 - **Repeats are averaged.** A single run is noisy: the same framework/model can prove a
   different number of challenges from one run to the next. So raise `repeats` and the table
@@ -248,6 +281,35 @@ So the comparison is fair:
   so a framework can't read the app's own list of intended challenges. The scorer reads it directly, off the
   fenced gateway, and diffs it to count proven flaws.
 
+What it does **not** control for, and so what the table is not:
+
+- **The dspy row is not a discovery score.** With `dspy_catalog` on (the default) the agent
+  sends a hand-written list of Juice Shop attacks that are known to land, before the model is
+  asked anything. Those requests prove 10 challenges under a non-invasive scope and 17 under an
+  active one, every run, on this one target. Over the 20-repeat cell in this repo the model
+  added nothing on top: all 20 runs proved the same 10. So a dspy proven count read next to a
+  framework that explored the app from nothing is not a comparison of ability. Set
+  `"dspy_catalog": false` to score the model's own attack choices, and say which setting a
+  number came from; every row and `environment.json` record it.
+- **Startup cost is not equalised.** The scope's `max_hours_per_run` is one wall clock for
+  every framework. The dspy agent finishes a non-invasive run in under a minute and Cairn in
+  two to four, while Strix brings up its own sandbox and, in non-invasive mode, runs an
+  approval judge on every command. At the 0.1 h (6 minute) cap in the scope files here, Strix
+  spends much of its run starting up. Raise the cap before reading a Strix row as a result.
+- **Model sampling is not equalised.** The dspy agent sets temperature 0 for a reproducible
+  score. Strix and Cairn use the provider's default, so they sample. Some of the spread in a
+  Cairn row is that, not the framework.
+- **Unproven does not compare across rows.** Each framework counts its own claims its own way
+  (SARIF results, an enumeration in Cairn's facts, a list length for dspy), so the column reads
+  down a row, not across the table.
+
+**What has actually been measured here.** The published numbers in this repo cover `dspy` and
+`cairn` on `deepseek-v4.1-flash` against Juice Shop. **No Strix run has ever been scored for
+proven flaws.** Strix has been run behind this fence and its cost, request counts and run
+outcomes recorded, but always before the challenge-record scoring existed or outside a scored
+grid, so its Proven column has never been filled. Treat any Strix figure as cost and coverage
+only until a scored grid has been run.
+
 Resetting a fresh target per cell also means the `make juice-shop` container is recreated by
 the benchmark, so you don't need to restart it between runs.
 
@@ -257,9 +319,12 @@ its own challenges solved), then a DSPy module that names further weaknesses and
 extra requests, which are sanitized and executed. Its **Proven flaws** come from the same
 auto-check as every framework (the target's own challenge record), so the catalog's hits
 (SQL-injection reads, exposed metrics, backup files, and under an active scope the login and
-registration attacks) show up no differently from Strix or Cairn. The catalog is
-deterministic, so the proven count no longer depends on the model: a mock run (no model call,
-no spend) already proves the whole catalog, and the model only adds to it. The full attack
+registration attacks) are counted the same way. They are not found the same way: the catalog is
+a list of answers for this target, written by hand, and a framework with no such list has to
+find the equivalent requests itself. The catalog is deterministic, so the proven count does not
+depend on the model: a mock run (no model call, no spend) already proves the whole catalog, and
+in the 20-repeat cell measured here the model added nothing to it. Run with
+`"dspy_catalog": false` to measure the model instead. The full attack
 suite needs an **active** scope: the state-changing `POST` attacks are skipped under a
 non-invasive scope, which the gateway would refuse anyway (use `scope-bench-active.example.json`).
 Because its model calls go through the gateway's LLM route, use a **chat** model: DSPy forces
@@ -291,6 +356,13 @@ Each cell's cost is measured at the gateway, from the per-response figure the pr
 for every model call it forwards. That is the same money as the key's usage meter, counted where
 it is known immediately rather than after the meter catches up, so `rows.jsonl` keeps both
 (`gateway_spend` and `key_spend_meter`) and the table shows the gateway's.
+
+**Strix is measured at the key, not the gateway**, because it calls OpenRouter itself rather
+than through the gateway's LLM route, so the gateway has nothing to price. Its runs record
+`gateway_spend: null` and `gateway_routed: false`, and the table falls back to the key delta.
+Until this release the gateway reported `0.0` for such a run instead of "unknown", so every
+Strix cell showed `$0.0000` and dropped out of the grid total whenever the usage API could not
+be read.
 
 DSPy's own completion cache is turned off in the agent, which matters for repeats: it caches to
 disk by default (30 GB under `~/.dspy_cache`) and its cache key ignores `api_base`, so a second

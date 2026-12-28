@@ -133,7 +133,7 @@ make bench                            # run the grid
 The full end-to-end quickstart (prerequisites, clone, key, target, worker image) is in
 [../BENCHMARK.md](../BENCHMARK.md).
 
-So the numbers are fair to compare:
+What the setup holds constant:
 
 - **Same setup for every cell.** The whole grid shares one scope, so every framework runs
   under the same model, request cap, time limit and mode. Each run records its own mode,
@@ -150,6 +150,21 @@ So the numbers are fair to compare:
   to count proven flaws); the scorer reads it directly, off the fenced gateway. Proven
   challenges the app marks solved from a plain page visit rather than a crafted exploit are
   also counted separately, so a page visit is not read as an exploit.
+
+What it does not hold constant, so what the table is not:
+
+- **The dspy agent brings its own answers.** With `dspy_catalog` on (the default) it sends a
+  hand-written list of Juice Shop attacks known to land before the model is asked anything, so
+  its proven count is a fixed floor for this target. `"dspy_catalog": false` scores the model's
+  own choices; both settings are recorded against every row.
+- **Startup cost and sampling are not equalised.** One wall clock covers agents whose startup
+  costs differ by minutes, and only the dspy agent pins its temperature.
+- **Strix has no scored run yet.** It has been run behind this fence with cost and coverage
+  recorded, but never in a grid that filled the proven column.
+- **The hour ledger carries over.** `max_hours_total` is spent across runs and
+  `.pentest-state/<engagement>.hours.json` is never reset, so a grid run on a machine that has
+  run it before can get shorter cells. `make bench` reports how many cells the remaining hours
+  cover and refuses when not even one cell could get its full run.
 
 ### Passive discovery
 
@@ -176,7 +191,7 @@ behind. It only touches containers and networks the runner made.
 | Rate and request cap | Gateway |
 | Window and hour caps | The runner kills the framework and its containers. The gateway also shuts itself at the same time |
 | Memory, CPU, processes | Docker limits on the sandbox |
-| Capabilities, privilege escalation, root filesystem | `harness/hardening.py`, applied by every adapter to its own container |
+| Capabilities, privilege escalation, root filesystem | `harness/hardening.py`, applied by the Cairn and DSPy adapters to their own containers. Strix's sandbox is created by Strix itself, so it gets the scope's memory, CPU and pid caps but not the capability drop or the read-only root |
 | Model budget | Strix's own budget; or the gateway, for frameworks that call the model from inside their container (Cairn, DSPy) |
 
 ### Container confinement
@@ -187,6 +202,12 @@ needs one names it), `no-new-privileges` is set, and resource caps come from the
 DSPy agent additionally runs with a **read-only root filesystem** as a **non-root user**; Cairn
 keeps a writable root, because it is an external image running its own server and its writable
 paths are not ours to enumerate.
+
+**Strix is the exception.** Its sandbox is created by Strix's own Docker client through
+`harness/strix_entry.py`, not by an adapter calling `hardening.sandbox_kwargs`, so it runs with
+Docker's default capability set, a writable root and root inside. It still gets the scope's
+memory, CPU and pid caps, and the fence still decides what it can reach. Closing that gap means
+applying the confinement inside the fenced backend.
 
 Two details matter:
 

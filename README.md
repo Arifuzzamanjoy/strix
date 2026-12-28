@@ -74,10 +74,20 @@ truth from self-report:
   reads it directly), and the table splits out the challenges solved by a plain page visit.
 - **Unproven suspicions** are each adapter's own count of claimed weaknesses: Strix from its
   SARIF, Cairn from its facts, the DSPy agent from what its module writes. Each adapter
-  reports its own number; the benchmark does no per-framework parsing.
+  reports its own number, counted its own way, so the column reads down a row rather than
+  across the table; the benchmark does no per-framework parsing.
+
+Counting proven flaws the same way is not the same as finding them the same way. The DSPy
+agent carries a hand-written catalog of Juice Shop attacks that are known to land, sent before
+the model is asked anything, so with `dspy_catalog` on its proven count is a fixed floor for
+this one target rather than a measure of the model or the framework. Set `"dspy_catalog": false`
+to score the model's own attack choices. **No Strix run has been scored for proven flaws yet**:
+Strix has been run behind the fence with its cost and coverage recorded, but never in a scored
+grid.
 
 A single run is noisy, so raise `repeats` and read the spread, not one number. The full
-scoring rules are in [`BENCHMARK.md`](BENCHMARK.md#7-results).
+scoring rules, and what the comparison does and does not control for, are in
+[`BENCHMARK.md`](BENCHMARK.md#7-results).
 
 ## Quick start (the benchmark)
 
