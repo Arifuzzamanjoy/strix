@@ -775,7 +775,8 @@ def http_tools(
             return f"error: {error}"
         _carry_auth(session, response)
         status, location, report = _response_report(response)
-        entry["status"] = status
+        # blen is the body size, so verify tells an object the server returned from an empty bounce.
+        entry.update({"status": status, "blen": len(response.text or "")})
         if location is not None:
             entry["location"] = location
         sink.append(entry)
@@ -1250,6 +1251,12 @@ SUBGOAL_LOG_CAP = 8
 # Techniques whose success shows as a marker in the request we can match on; a subgoal outside this
 # set (idor, a forced browse) is judged achieved by the target serving its object at all.
 KNOWN_TECHNIQUES = frozenset({"sqli", "path-traversal", "xss", "auth", "state-change"})
+# Techniques proved by the server returning the object itself, not by a payload marker: an access
+# check, so a redirect-to-login or an empty body is not proof. See verify_subgoal.
+LANDING_TECHNIQUES = frozenset({"idor", "bola", "forced-browse"})
+# A 2xx with a body this small or smaller (an empty string, ``[]``, ``{}``) is not an object the
+# server handed back, so it does not prove an IDOR.
+IDOR_MIN_BODY = 2
 
 
 @dataclass
@@ -1314,20 +1321,42 @@ def _subgoal_result_match(goal_path: str, result: dict[str, object]) -> bool:
 def verify_subgoal(goal: Subgoal, sink: list[dict[str, object]], since: int) -> tuple[str, str]:
     """Judge this round's subgoal against what the target served, not the agent's claim.
 
-    Reads only the requests added this round (``sink[since:]``). ``achieved`` when a request on the
-    subgoal's path landed (the target acted on it, ``< 400`` or ``>= 500``) and, for a technique
-    whose payload is observable, that request carried the technique's marker; ``failed`` when the
-    path was hit but nothing landed for it; ``inconclusive`` when the agent never reached the path.
-    Grounding the check in the sink is the ATOBench lesson that an agent's verdict is unreliable.
+    Reads only the requests added this round (``sink[since:]``). ``inconclusive`` when the agent
+    never reached the path. Otherwise the bar depends on the technique, so a near miss is not
+    mistaken for proof (the ATOBench lesson that an agent's own verdict is unreliable):
+
+    * XSS proves itself only when a script actually ran, which the browser reports as a fired
+      dialog; a page that merely rendered the reflected payload is not proof.
+    * IDOR and forced browse are proved by the server returning the object, so they need a 2xx
+      with a real body: a redirect is a bounce (often to login) and an empty body is not an object.
+    * The other classes carry a marker in the request (a SQL payload, a traversal sequence), so a
+      landed response (``< 400`` or ``>= 500``) on which that marker matches is the proof.
     """
     new = sink[since:]
     touched = [item for item in new if _subgoal_result_match(goal.path, item)]
     if not touched:
         return "inconclusive", f"no request reached {goal.path}"
     technique = goal.technique.lower()
+    if technique == "xss":
+        for item in touched:
+            dialog = item.get("dialog")
+            if dialog:
+                return "achieved", f"XSS dialog fired on {goal.path}: {dialog}"
+        return "failed", f"no script executed on {goal.path} (a reflected payload is not proof)"
+    landing = technique in LANDING_TECHNIQUES
     for item in touched:
         status = item.get("status")
-        if not (isinstance(status, int) and (status < 400 or status >= 500)):
+        if not isinstance(status, int):
+            continue
+        if landing:
+            # Access, not a bounce: only a 2xx that returned a real body is another user's object.
+            if not 200 <= status < 300:
+                continue
+            blen = item.get("blen")
+            if isinstance(blen, int) and blen <= IDOR_MIN_BODY:
+                continue
+            return "achieved", f"{item.get('method')} {goal.path} -> {status} ({blen}b)"
+        if not (status < 400 or status >= 500):
             continue
         payload = ""
         form = item.get("form")

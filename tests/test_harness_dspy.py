@@ -753,6 +753,30 @@ def test_runner_verify_subgoal_grounds_the_verdict_in_the_sink() -> None:
     assert status == "inconclusive"
 
 
+def test_runner_verify_subgoal_requires_real_proof_for_xss_and_idor() -> None:
+    runner = _load_runner()
+    sub = runner.Subgoal
+
+    # XSS proves itself only when a script ran, which the browser reports as a fired dialog; a
+    # page that merely rendered the reflected payload is not proof (#5).
+    payload = "/#/search?q=<script>alert(1)</script>"
+    fired = [{"method": "BROWSE", "path": payload, "status": 200, "dialog": ["xss"]}]
+    status, evidence = runner.verify_subgoal(sub("xss", "GET", "/#/search"), fired, 0)
+    assert status == "achieved" and "dialog" in evidence.lower()
+    reflected = [{"method": "BROWSE", "path": payload, "status": 200}]
+    status, _ = runner.verify_subgoal(sub("xss", "GET", "/#/search"), reflected, 0)
+    assert status == "failed"  # reflected but no script executed
+
+    # IDOR needs a 2xx that returned a real body; a redirect bounce or an empty body is not an
+    # object the server handed back (#6).
+    served = [{"method": "GET", "path": "/api/Users/2", "status": 200, "blen": 350}]
+    assert runner.verify_subgoal(sub("idor", "GET", "/api/Users/2"), served, 0)[0] == "achieved"
+    bounce = [{"method": "GET", "path": "/api/Users/2", "status": 302, "location": "/login"}]
+    assert runner.verify_subgoal(sub("idor", "GET", "/api/Users/2"), bounce, 0)[0] == "failed"
+    empty = [{"method": "GET", "path": "/api/Users/2", "status": 200, "blen": 2}]
+    assert runner.verify_subgoal(sub("idor", "GET", "/api/Users/2"), empty, 0)[0] == "failed"
+
+
 def test_runner_pick_subgoal_parses_and_sanitizes_the_planner_output() -> None:
     runner = _load_runner()
 
@@ -789,7 +813,8 @@ def test_runner_react_memory_threads_the_subgoal_ledger(monkeypatch: pytest.Monk
     runner = _load_runner()
     monkeypatch.setattr(runner, "configure_lm", lambda *_a, **_k: None)
     monkeypatch.setattr(runner, "browser_available", lambda: False)
-    resp = SimpleNamespace(status_code=200, text="ok", headers={})
+    # A real body so the idor subgoal the fake planner picks verifies as achieved, not a bounce.
+    resp = SimpleNamespace(status_code=200, text='{"id": 2, "email": "other@x"}', headers={})
     monkeypatch.setattr(runner.requests, "Session", lambda: _FakeSession(get_resp=resp))
     planner_states: list[str] = []
     agent_states: list[str] = []
