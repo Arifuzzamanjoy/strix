@@ -575,7 +575,7 @@ def render_results(cfg: BenchConfig, rows: list[dict[str, Any]], spent: float) -
     header = "| " + " | ".join(SUMMARY_COLUMNS) + " |"
     rule = "|" + "|".join("---:" if c in NUMERIC_SUMMARY else "---" for c in SUMMARY_COLUMNS) + "|"
     lines = [
-        f"# Benchmark results — {datetime.now(UTC):%Y-%m-%d %H:%M UTC}",
+        f"# Benchmark results, {datetime.now(UTC):%Y-%m-%d %H:%M UTC}",
         "",
         f"Target: `{cfg.target}` · scope: `{cfg.scope}` · budget cap: ${cfg.budget_usd:.2f} "
         f"(stop at ${cfg.stop_at:.2f}, ${cfg.margin_usd:.2f} margin for meter lag)",
@@ -780,7 +780,7 @@ def write_outputs(
     table = summary_table(aggregate(rows))
     write_csv(out_dir / "results.csv", table)
     write_json(out_dir / "results.json", table)
-    say(f"wrote {out_dir / 'RESULTS.md'} (+ results.csv, results.json) — total spend ${spent:.4f}")
+    say(f"wrote {out_dir / 'RESULTS.md'} (+ results.csv, results.json); total spend ${spent:.4f}")
 
 
 if __name__ == "__main__":
