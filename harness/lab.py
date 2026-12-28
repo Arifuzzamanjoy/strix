@@ -35,7 +35,13 @@ class LabError(RuntimeError):
     """The lab target could not be reset or read."""
 
 
-DEFAULT_IMAGE = "bkimminich/juice-shop:v17.1.0"
+# Pinned by digest, not by tag: a tag can be re-pushed, so results that name only a tag cannot
+# be matched to the app that produced them. Every proven count in this repo was measured against
+# this digest. `name:tag@sha256:` keeps the version readable and still resolves by digest.
+DEFAULT_IMAGE = (
+    "bkimminich/juice-shop:v17.1.0@sha256:"
+    "57170ba190744b9e22469d9ab5934946cd3e53e2e66b12e4c0c1019e1bea7a6b"
+)
 DEFAULT_CONTAINER = "juice-shop"
 DEFAULT_PORT = 3001
 # The address the fence maps host.docker.internal to (Docker's default bridge gateway),
@@ -47,9 +53,12 @@ DEFAULT_HOST = "172.17.0.1"
 RESET_ATTEMPTS = 3
 
 # WebGoat: the second, unseen benchmark target (the DSPy exploit catalog was written for Juice
-# Shop, not this). It is pinned so a generality score is reproducible and comparable across runs;
-# v2023.8 is image digest sha256:01672eb9aeba60d042ae1131d6de683b98fa64e9da60fa5d3daad2642a6795dd.
-WEBGOAT_IMAGE = "webgoat/webgoat:v2023.8"
+# Shop, not this). Pinned by digest for the same reason as the Juice Shop image above, so a
+# generality score is reproducible and comparable across runs.
+WEBGOAT_IMAGE = (
+    "webgoat/webgoat:v2023.8@sha256:"
+    "01672eb9aeba60d042ae1131d6de683b98fa64e9da60fa5d3daad2642a6795dd"
+)
 WEBGOAT_CONTAINER = "webgoat"
 WEBGOAT_PORT = 3003
 # WebGoat serves under a context path and tracks progress per authenticated user (unlike Juice

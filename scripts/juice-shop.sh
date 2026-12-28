@@ -9,7 +9,9 @@
 # challenges. A loopback-only bind (127.0.0.1) is NOT reachable from inside the fence.
 # Pass a bind address as the second argument to override (e.g. 0.0.0.0 for all interfaces).
 set -euo pipefail
-IMAGE="bkimminich/juice-shop:v17.1.0"
+# Pinned by digest: a tag can be re-pushed, and every proven count in this repo was
+# measured against this one. Keep it in step with harness/lab.py DEFAULT_IMAGE.
+IMAGE="bkimminich/juice-shop:v17.1.0@sha256:57170ba190744b9e22469d9ab5934946cd3e53e2e66b12e4c0c1019e1bea7a6b"
 NAME="juice-shop"
 PORT="${1:-3001}"
 BIND="${2:-172.17.0.1}"

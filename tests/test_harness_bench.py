@@ -15,10 +15,26 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
+# Held before the autouse fixture below replaces the module attribute, so the one test that
+# exercises the real ledger still reaches it.
+HOUR_LEDGER = bench.hour_ledger
+
+
 @pytest.fixture(autouse=True)
 def _no_settle_wait(monkeypatch: pytest.MonkeyPatch) -> None:
     """Drop the usage-meter settle delay; unit tests stub the meter, so it never moves."""
     monkeypatch.setattr(bench, "SETTLE_INTERVAL", 0.0)
+
+
+@pytest.fixture(autouse=True)
+def _no_hour_ledger(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the hour check out of the way of every other test.
+
+    ``main`` reads the engagement's real ledger under ``.pentest-state``, so without this a run
+    of the suite would pass or fail depending on how many benchmark hours this machine has used.
+    The tests for the check itself call ``hour_warning`` directly.
+    """
+    monkeypatch.setattr(bench, "hour_ledger", lambda _scope: {})
 
 
 def write_config(tmp_path: Path, **changes: object) -> Path:
@@ -438,9 +454,12 @@ def test_environment_manifest_records_what_produced_the_results(
     # A results table alone cannot be matched to the bits that produced it, so the commit,
     # the image digests and the daemon are recorded next to it.
     monkeypatch.setattr(bench, "_command", lambda *_a: "stub")
+    monkeypatch.setattr(bench, "_diff_hash", lambda: "cafe")
     monkeypatch.setattr(bench, "image_digests", lambda names: {n: "sha256:abc" for n in names if n})
     manifest = bench.environment_manifest(bench.load_config(write_config(tmp_path)))
-    assert manifest["git"] == {"commit": "stub", "dirty": True}
+    # A dirty tree is recorded by the hash of its diff, so two runs off the same commit with
+    # different uncommitted edits do not read as the same code.
+    assert manifest["git"] == {"commit": "stub", "dirty": True, "diff_sha256": "cafe"}
     assert manifest["docker"] == "stub"
     assert manifest["config"]["frameworks"] == ["cairn", "strix"]
     assert all(d.startswith("sha256:") for d in manifest["images"].values())
@@ -467,3 +486,127 @@ def test_ceiling_reports_the_solvable_count() -> None:
 def test_ceiling_is_silent_for_a_target_that_cannot_say() -> None:
     assert bench._ceiling(SimpleNamespace()) == ""
     assert bench._ceiling(None) == ""
+
+
+LEDGER = {
+    "engagement": "bench",
+    "used_hours": 1.0,
+    "hours_left": 2.0,
+    "max_hours_total": 3.0,
+    "max_hours_per_run": 0.1,
+    "ledger": "/state/bench.hours.json",
+}
+
+
+def test_hour_warning_is_silent_when_the_hours_cover_the_grid() -> None:
+    assert bench.hour_warning(LEDGER, cells=20) == ""
+
+
+def test_hour_warning_names_how_many_cells_the_hours_left_cover() -> None:
+    # 2.0h left at 0.1h a run covers 20 of 40 cells. The rest get a shorter deadline from
+    # scope.deadline without failing, and the grid runs frameworks in the order listed, so
+    # the shortening lands on the last framework and reads as that framework doing less.
+    warning = bench.hour_warning(LEDGER, cells=40)
+    assert warning.startswith("warning:")
+    assert "20 of 40 cells" in warning
+    assert "/state/bench.hours.json" in warning
+
+
+def test_hour_warning_stops_a_grid_with_no_room_for_one_full_run() -> None:
+    spent = {**LEDGER, "used_hours": 2.95, "hours_left": 0.05}
+    warning = bench.hour_warning(spent, cells=1)
+    assert warning.startswith("stop:")
+
+
+def test_hour_warning_is_silent_without_a_readable_scope() -> None:
+    assert bench.hour_warning({}, cells=10) == ""
+
+
+def test_hour_ledger_reports_what_the_engagement_has_spent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scope = tmp_path / "scope.json"
+    scope.write_text(
+        json.dumps(
+            {
+                "engagement": "ledger-test",
+                "domains": ["juice.test"],
+                "window": {"start": "00:00", "end": "23:59"},
+                "valid_until": "2099-01-01",
+                "max_hours_total": 3,
+                "max_hours_per_run": 0.1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    state = tmp_path / "state"
+    monkeypatch.setattr(bench, "STATE_DIR", state)
+    bench.HourLedger(state, "ledger-test").record("abcd1234", 1800.0)
+    ledger = HOUR_LEDGER(str(scope))
+    assert ledger["engagement"] == "ledger-test"
+    assert ledger["used_hours"] == pytest.approx(0.5)
+    assert ledger["hours_left"] == pytest.approx(2.5)
+
+
+def test_main_stops_when_the_engagement_has_no_hours_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(bench, "hour_ledger", lambda _scope: {**LEDGER, "hours_left": 0.0})
+    monkeypatch.setattr(bench, "run_cell", lambda *_a, **_k: pytest.fail("no cell may start"))
+    config = write_config(tmp_path, out=str(tmp_path / "out"), mock=True)
+    assert bench.main(["--config", str(config)]) == 2
+
+
+def test_run_cell_records_the_catalog_setting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, dict[str, str]] = {}
+
+    def fake_run(_command: list[str], **kwargs: Any) -> SimpleNamespace:
+        captured["env"] = kwargs["env"]
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(bench.subprocess, "run", fake_run)
+    # Exported in the shell, where it used to decide what a grid measured without leaving a
+    # trace in the results. The config wins, either way.
+    monkeypatch.setenv("DSPY_CATALOG", "0")
+    cfg = bench.load_config(write_config(tmp_path))
+    assert cfg.dspy_catalog is True
+    bench.run_cell(cfg, bench.Cell("dspy", "openrouter/x", 1), dry_run=True)
+    assert captured["env"]["DSPY_CATALOG"] == "1"
+
+    cfg = bench.load_config(write_config(tmp_path, dspy_catalog=False))
+    bench.run_cell(cfg, bench.Cell("dspy", "openrouter/x", 1), dry_run=True)
+    assert captured["env"]["DSPY_CATALOG"] == "0"
+
+
+def test_results_say_a_dspy_row_is_not_a_discovery_score(tmp_path: Path) -> None:
+    cfg = bench.load_config(write_config(tmp_path, frameworks=["dspy"]))
+    rows = [{"framework": "dspy", "model": "m", "proven": 10, "leads": 8, "key_spend": 0.003}]
+    assert "not a discovery score" in bench.render_results(cfg, rows, 0.003)
+    off = bench.load_config(write_config(tmp_path, frameworks=["dspy"], dspy_catalog=False))
+    rendered = bench.render_results(off, rows, 0.003)
+    assert "not a discovery score" not in rendered
+    assert "dspy_catalog" in rendered
+    # Nothing to say about the catalog when no dspy cell ran.
+    cairn = bench.load_config(write_config(tmp_path, frameworks=["cairn"]))
+    assert "catalog" not in bench.render_results(cairn, rows, 0.003)
+
+
+def test_runs_column_says_when_the_means_are_over_fewer_runs() -> None:
+    # A cell whose run never wrote a result still counts as a run, but the means divide by
+    # only the runs that have the number, so the column has to say so.
+    group = [
+        {"framework": "dspy", "model": "m", "proven": 10, "leads": 8},
+        {"framework": "dspy", "model": "m", "proven": 8, "leads": 6},
+        {"framework": "dspy", "model": "m", "rc": 2},
+    ]
+    summary = bench.aggregate(group)[0]
+    assert summary["runs"] == 3
+    assert summary["proven_runs"] == 2
+    assert bench.summary_table([summary])[0]["Runs"] == "2 of 3"
+
+
+def test_runs_column_is_a_plain_count_when_every_run_scored() -> None:
+    group = [{"framework": "dspy", "model": "m", "proven": 10, "leads": 8}]
+    assert bench.summary_table(bench.aggregate(group))[0]["Runs"] == "1"

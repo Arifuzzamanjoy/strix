@@ -27,11 +27,12 @@ DVWA_PORT="${2:-3002}"
 WEBGOAT_PORT="${3:-3003}"
 BIND="${4:-172.17.0.1}"
 
-DVWA_IMAGE="vulnerables/web-dvwa:latest"
-# Pinned so the WebGoat generality score is reproducible (digest
-# sha256:01672eb9aeba60d042ae1131d6de683b98fa64e9da60fa5d3daad2642a6795dd). The harness scores it
-# with harness.lab.WebGoat, which expects this pin — keep the two in step.
-WEBGOAT_IMAGE="webgoat/webgoat:v2023.8"
+# Pinned by digest. `:latest` moves, and a training range that changes under the tuner
+# makes one run's landed-request score incomparable with the next.
+DVWA_IMAGE="vulnerables/web-dvwa:latest@sha256:dae203fe11646a86937bf04db0079adef295f426da68a92b40e3b181f337daa7"
+# Pinned by digest so the WebGoat generality score is reproducible. The harness scores it with
+# harness.lab.WebGoat, which carries the same pin: keep the two in step.
+WEBGOAT_IMAGE="webgoat/webgoat:v2023.8@sha256:01672eb9aeba60d042ae1131d6de683b98fa64e9da60fa5d3daad2642a6795dd"
 
 wait_http() {  # url attempts
   local url="$1" attempts="$2" i code

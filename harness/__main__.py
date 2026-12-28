@@ -150,13 +150,21 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 1 if found else 0
 
 
-def gateway_llm_cost(log: list[dict[str, Any]]) -> float | None:
+def gateway_llm_cost(log: list[dict[str, Any]], *, routed: bool = True) -> float | None:
     """What this run's model calls cost, as the gateway measured them.
 
-    None when the gateway forwarded model calls but the provider reported no cost for any of
-    them, so a missing figure is never shown as $0.00 spent. A run with no model calls at all
-    costs nothing, which is 0.0 rather than unknown.
+    None when the framework does not call the model through the gateway at all: Strix talks to
+    OpenRouter directly, so the gateway has nothing to measure and 0.0 would read as "this run
+    was free". The benchmark prefers this figure over the key's own meter, so a zero here showed
+    every Strix cell as $0.0000 and left Strix out of the grid total whenever the usage API
+    could not be read.
+
+    None also when the gateway forwarded model calls but the provider reported no cost for any
+    of them, so a missing figure is never shown as $0.00 spent. A routed run with no model calls
+    at all costs nothing, which is 0.0 rather than unknown.
     """
+    if not routed:
+        return None
     llm = [
         entry for entry in log if entry.get("kind") == "llm" and entry.get("event") == "forwarded"
     ]
@@ -254,7 +262,7 @@ def _guarded_run(
     if spent_before is not None and spent_after is not None:
         key_spend = round(spent_after - spent_before, 6)
     counts = Counter(entry["event"] for entry in log if entry.get("kind") == "target")
-    gateway_spend = gateway_llm_cost(log)
+    gateway_spend = gateway_llm_cost(log, routed=framework.needs_llm_route)
     result: dict[str, Any] = {
         "run_id": run_id,
         "engagement": scope.engagement,
@@ -271,8 +279,10 @@ def _guarded_run(
         "key_spend_usd": key_spend,
         # What the gateway billed for this run's own model calls, summed from the provider's
         # per-response figure. Unlike key_spend_usd it does not depend on an account-wide meter
-        # catching up, so a short cheap run reports its real cost instead of 0.0.
+        # catching up, so a short cheap run reports its real cost instead of 0.0. It is null for
+        # a framework that calls the model itself, which gateway_routed records.
         "gateway_spend_usd": gateway_spend,
+        "gateway_routed": framework.needs_llm_route,
         "leads": outcome.leads,
         "note": outcome.note,
         "summary": outcome.summary,

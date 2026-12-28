@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import os
 import platform
@@ -33,7 +34,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from harness.__main__ import RUNS_DIR, key_spent, model_settings, say
+from harness.__main__ import RUNS_DIR, STATE_DIR, key_spent, model_settings, say
 from harness.lab import (
     DEFAULT_CONTAINER,
     DEFAULT_HOST,
@@ -46,6 +47,7 @@ from harness.lab import (
     is_page_visit,
     newly_solved,
 )
+from harness.scope import HourLedger, ScopeError, load_scope
 
 
 @dataclass(frozen=True)
@@ -72,6 +74,13 @@ class BenchConfig:
     min_cell_usd: float = 0.02
     mock: bool = False
     out: str = ""
+    # DSPy's exploit catalog. On (the default) the agent sends a hand-written list of Juice Shop
+    # attacks that are known to land, so its proven count is a deterministic floor the model
+    # does not move. Off scores the model's own attack choices instead. It was only ever settable
+    # through the DSPY_CATALOG environment variable, which left no trace in the results, so a
+    # catalog-off grid and a catalog-on grid wrote indistinguishable tables; as a config field it
+    # is recorded against every row and in environment.json.
+    dspy_catalog: bool = True
     # When set, reset the target to a fresh Juice Shop before each cell and count the
     # challenges it marks solved during the run (the auto-filled "Proven flaws" column).
     fresh_target: bool = False
@@ -140,6 +149,64 @@ def scope_settings(scope: str) -> dict[str, Any]:
         "max_requests": raw.get("max_requests"),
         "max_hours_per_run": raw.get("max_hours_per_run"),
     }
+
+
+def hour_ledger(scope: str) -> dict[str, Any]:
+    """What the engagement's hour ledger holds, empty when the scope file cannot be read.
+
+    ``max_hours_total`` is spent across every run of an engagement and the ledger behind it is
+    never reset, so it carries over between grids. Recording it beside the results is what lets
+    a reader tell a grid that ran with the full clock from one that did not.
+    """
+    try:
+        loaded = load_scope(Path(scope))
+    except ScopeError:
+        return {}
+    used = HourLedger(STATE_DIR, loaded.engagement).used_hours()
+    return {
+        "engagement": loaded.engagement,
+        "used_hours": round(used, 4),
+        "hours_left": round(loaded.max_hours_total - used, 4),
+        "max_hours_total": loaded.max_hours_total,
+        "max_hours_per_run": loaded.max_hours_per_run,
+        "ledger": str(STATE_DIR / f"{loaded.engagement}.hours.json"),
+    }
+
+
+def hour_warning(ledger: dict[str, Any], cells: int) -> str:
+    """Why this grid would not give every cell the same clock, if it would not.
+
+    Once the hours left fall below ``max_hours_per_run`` the runner does not fail: ``deadline``
+    quietly returns an earlier stop, so the cell gets a shorter run than the ones before it. The
+    grid walks frameworks in the order they are listed, so the shortening lands on whichever
+    framework is listed last, which reads as that framework doing less rather than as having had
+    less time. A line starting ``stop:`` means no cell could get its full clock.
+    """
+    if not ledger:
+        return ""
+    left, per_run = ledger["hours_left"], ledger["max_hours_per_run"]
+    where = f"clear {ledger['ledger']} or raise max_hours_total"
+    if left < per_run:
+        return (
+            f"stop: engagement {ledger['engagement']!r} has {left:.2f}h left of its "
+            f"{ledger['max_hours_total']:g}h total, under the {per_run:g}h one run may take, "
+            f"so every cell would be cut short; {where}"
+        )
+    if left < cells * per_run:
+        return (
+            f"warning: {left:.2f}h left of the {ledger['max_hours_total']:g}h total covers "
+            f"{int(left / per_run)} of {cells} cells at the full {per_run:g}h. Later cells get "
+            f"a shorter run, and the last framework listed loses the most; {where}"
+        )
+    return ""
+
+
+def hour_check(scope: str, cells: int) -> bool:
+    """Say what the engagement's hour ledger leaves, and whether this grid may run at all."""
+    warning = hour_warning(hour_ledger(scope), cells)
+    if warning:
+        say(warning)
+    return not warning.startswith("stop:")
 
 
 def lab_for(cfg: BenchConfig) -> JuiceShop:
@@ -241,6 +308,20 @@ def _command(*args: str) -> str:
     return done.stdout.strip().splitlines()[0] if done.returncode == 0 and done.stdout else ""
 
 
+def _diff_hash() -> str:
+    """sha256 of the uncommitted diff, empty when git cannot be read."""
+    try:
+        done = subprocess.run(
+            ("git", "diff", "HEAD"),  # noqa: S607
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return hashlib.sha256(done.stdout).hexdigest() if done.returncode == 0 else ""
+
+
 def image_digests(names: list[str]) -> dict[str, str]:
     """The repo digest (or local image id) of each image, so a rerun can tell them apart.
 
@@ -267,11 +348,22 @@ def environment_manifest(cfg: BenchConfig) -> dict[str, Any]:
     dirty = bool(_command("git", "status", "--porcelain"))
     return {
         "recorded": datetime.now(UTC).isoformat(timespec="seconds"),
-        "git": {"commit": commit, "dirty": dirty},
+        # A dirty tree cannot be reconstructed from the commit alone, so the uncommitted diff is
+        # hashed as well: two runs reporting the same commit and the same diff really did run the
+        # same code, and a reader can tell "dirty" from "dirty in the same way".
+        "git": {"commit": commit, "dirty": dirty, "diff_sha256": _diff_hash() if dirty else ""},
         "python": sys.version.split()[0],
         "platform": platform.platform(),
         "docker": _command("docker", "version", "--format", "{{.Server.Version}}"),
         "uv": _command("uv", "--version"),
+        # The engagement's spent hours, which decide how long a cell is allowed to run, and the
+        # adapter settings that are read from the environment rather than from this config.
+        "hours": hour_ledger(cfg.scope),
+        "agent_env": {
+            name: os.environ[name]
+            for name in sorted(os.environ)
+            if name.startswith(("DSPY_", "CAIRN_", "HARNESS_")) and not name.endswith("_KEY")
+        },
         "images": image_digests(
             [
                 cfg.juice_image,
@@ -315,6 +407,8 @@ def run_cell(
         env["CAIRN_IMAGE"] = cfg.cairn_image
     if cfg.mock:
         env["CAIRN_MOCK"] = "1"
+    # Set either way, so an exported DSPY_CATALOG cannot quietly decide what the grid measured.
+    env["DSPY_CATALOG"] = "1" if cfg.dspy_catalog else "0"
     command = [
         sys.executable,
         "-m",
@@ -394,6 +488,11 @@ def aggregate(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "framework": key[0],
                 "model": key[1],
                 "runs": len(group),
+                # Runs that produced a proven figure at all. A cell whose run never wrote a
+                # result (it was refused, or died before the record) still counts as a run, but
+                # the means below divide by only the runs that have the number, so reporting one
+                # count made the table say it averaged more runs than it did.
+                "proven_runs": len(proven),
                 "proven_mean": _mean(proven),
                 "proven_min": min(proven) if proven else None,
                 "proven_max": max(proven) if proven else None,
@@ -407,6 +506,12 @@ def aggregate(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return summary
 
 
+def _runs(summary: dict[str, Any]) -> str:
+    """How many runs the means are over, saying so when that is fewer than the cell's runs."""
+    attempted, scored = int(summary["runs"]), int(summary.get("proven_runs") or 0)
+    return str(attempted) if scored in (0, attempted) else f"{scored} of {attempted}"
+
+
 def summary_table(summary: list[dict[str, Any]]) -> list[dict[str, str]]:
     """One client-readable record per framework+model, keyed by ``SUMMARY_COLUMNS``."""
     out: list[dict[str, str]] = []
@@ -416,7 +521,7 @@ def summary_table(summary: list[dict[str, Any]]) -> list[dict[str, str]]:
             {
                 "Framework": str(s["framework"]),
                 "Model": str(s["model"]).split("/")[-1],
-                "Runs": str(s["runs"]),
+                "Runs": _runs(s),
                 "Proven (mean)": f"{s['proven_mean']:.1f}" if tracked else "",
                 "Proven (range)": _range(s["proven_min"], s["proven_max"]),
                 "Of which page-visit (mean)": f"{s['page_visit_mean']:.1f}" if tracked else "",
@@ -440,6 +545,31 @@ def write_json(path: Path, data: Any) -> None:
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
+def _catalog_line(cfg: BenchConfig) -> str:
+    """What a dspy row's proven count is made of, said in the table rather than only in the docs.
+
+    With the catalog on, the dspy agent sends a hand-written list of Juice Shop attacks that are
+    known to land before the model does anything, so its proven count is a fixed floor for this
+    one target and does not measure the model or the framework. A reader comparing that number
+    with a framework that explored the app from nothing is not comparing like with like, and the
+    table has to say so where the number is.
+    """
+    if "dspy" not in cfg.frameworks:
+        return ""
+    if cfg.dspy_catalog:
+        return (
+            "**The dspy row is not a discovery score.** Its agent carries a hand-written "
+            "catalog of Juice Shop attacks that are known to land, sent before the model is "
+            "asked anything, so its proven count is a fixed floor for this target rather than "
+            'something the model or the framework found. Set `"dspy_catalog": false` to score '
+            "the model's own attack choices instead."
+        )
+    return (
+        'The dspy agent ran with `"dspy_catalog": false`, so its proven count comes from the '
+        "model's own attack choices and not from the hand-written Juice Shop catalog."
+    )
+
+
 def render_results(cfg: BenchConfig, rows: list[dict[str, Any]], spent: float) -> str:
     table = summary_table(aggregate(rows))
     header = "| " + " | ".join(SUMMARY_COLUMNS) + " |"
@@ -459,16 +589,21 @@ def render_results(cfg: BenchConfig, rows: list[dict[str, Any]], spent: float) -
         f"**Total measured model cost: ${spent:.4f}.**",
         "",
         "Each row averages the repeats of one framework+model cell; _(range)_ is the min-max "
-        "across them, so a single noisy run is not read as a score. _Proven (mean)_ is the "
+        "across them, so a single noisy run is not read as a score. _Runs_ reads `n of m` when "
+        "the means are over fewer runs than the cell attempted. _Proven (mean)_ is the "
         "number of Juice Shop challenges the target itself marked solved (a fresh target per "
         "run, diffed over `GET /api/Challenges`); _of which page-visit_ is how many of those "
-        "were solved by a plain visit/read rather than a crafted exploit. _Unproven_ are the "
-        "weaknesses a framework merely claimed. Every framework runs under the same model, "
+        "were solved by a plain visit/read rather than a crafted exploit. _Unproven_ is each "
+        "framework's own count of what it claimed, measured a different way per framework, so "
+        "it does not compare across rows. Every framework runs under the same model, "
         "budget and time from the shared scope (shown as Mode/Image here, in full per run in "
-        "`rows.jsonl`, which also holds the solved challenge names). Model cost is the real "
+        "`rows.jsonl`, which also holds the solved challenge names). Model cost is measured at "
+        "the gateway where the framework calls the model through it, and is otherwise the "
         "OpenRouter key delta, which settles a little higher than shown because the usage API "
         "lags.",
     ]
+    if catalog := _catalog_line(cfg):
+        lines += ["", catalog]
     return "\n".join(lines) + "\n"
 
 
@@ -538,6 +673,20 @@ def persist_row(row: dict[str, Any], rows: list[dict[str, Any]], rows_path: Path
         handle.write(json.dumps(row) + "\n")
 
 
+def open_run_dir(cfg: BenchConfig, stamp: str) -> tuple[Path, Path]:
+    """The directory this grid writes to, and an empty rows.jsonl inside it.
+
+    A reused out_dir (an explicit cfg.out) may still hold rows.jsonl from an earlier run.
+    RESULTS.md is rebuilt from this run's rows alone, so the detail record starts fresh too;
+    otherwise rows.jsonl would mix old and new cells and disagree with RESULTS.md.
+    """
+    out_dir = Path(cfg.out) if cfg.out else RUNS_DIR / f"benchmark-{stamp}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rows_path = out_dir / "rows.jsonl"
+    rows_path.unlink(missing_ok=True)
+    return out_dir, rows_path
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="harness.bench", description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
@@ -547,13 +696,10 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_config(args.config)
     grid = build_grid(cfg)
     stamp = f"{datetime.now(UTC):%Y%m%d-%H%M%S}"
-    out_dir = Path(cfg.out) if cfg.out else RUNS_DIR / f"benchmark-{stamp}"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    rows_path = out_dir / "rows.jsonl"
-    # A reused out_dir (an explicit cfg.out) may still hold rows.jsonl from an earlier run.
-    # RESULTS.md is rebuilt from this run's rows alone, so start the detail record fresh too;
-    # otherwise rows.jsonl would mix old and new cells and disagree with RESULTS.md.
-    rows_path.unlink(missing_ok=True)
+    out_dir, rows_path = open_run_dir(cfg, stamp)
+
+    if not hour_check(cfg.scope, len(grid)):
+        return 2
 
     _, key, _ = model_settings()
     live = not (cfg.mock or args.dry_run)
@@ -601,6 +747,7 @@ def main(argv: list[str] | None = None) -> int:
             # under and the grid's uniformity is auditable from the results alone.
             "image": cfg.juice_image,
             "budget_usd": budget if budget is not None else scope_cap,
+            "dspy_catalog": cfg.dspy_catalog,
             "mode": settings["mode"],
             "max_requests": settings["max_requests"],
             "max_hours_per_run": settings["max_hours_per_run"],

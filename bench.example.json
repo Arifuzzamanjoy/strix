@@ -8,6 +8,7 @@
   ],
   "repeats": 1,
   "cairn_image": "cairn-worker-lite:pi",
+  "dspy_catalog": true,
   "budget_usd": 1.0,
   "margin_usd": 0.2,
   "fresh_target": true

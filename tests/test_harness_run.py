@@ -188,8 +188,15 @@ def test_gateway_llm_cost_sums_what_the_provider_charged() -> None:
 
 
 def test_gateway_llm_cost_is_zero_without_model_calls() -> None:
-    # A run that never called the model really did spend nothing.
+    # A routed run that never called the model really did spend nothing.
     assert runner.gateway_llm_cost([{"kind": "target", "event": "forwarded"}]) == 0.0
+
+
+def test_gateway_llm_cost_is_unknown_for_a_framework_that_calls_the_model_itself() -> None:
+    # Strix talks to OpenRouter directly, so the gateway log holds no model call to price.
+    # Reporting 0.0 there showed every Strix cell as $0.0000 and dropped it from the grid
+    # total, because the benchmark prefers this figure over the key's own meter.
+    assert runner.gateway_llm_cost([{"kind": "target", "event": "forwarded"}], routed=False) is None
 
 
 def test_gateway_llm_cost_is_unknown_when_no_cost_was_reported() -> None:

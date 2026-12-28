@@ -70,6 +70,10 @@ def run_facts(result: dict[str, Any]) -> str:
         f"- Requests blocked by the gateway: {requests['blocked']}",
         f"- Requests that failed: {requests['failed']}",
         f"- Model cost reported by the framework: {'unknown' if cost is None else f'${cost:.4f}'}",
+        # Both are shown because they are measured differently: the gateway counts this run's
+        # own calls as the provider priced them, while the key figure is a delta of an
+        # account-wide meter that lags a short run and can read $0.0000 for money really spent.
+        f"- Model cost measured at the gateway: {_money(result.get('gateway_spend_usd'))}",
         f"- Spend on the OpenRouter key during the run: {_money(result.get('key_spend_usd'))}",
         f"- Framework note: {result['note']}",
         "",
