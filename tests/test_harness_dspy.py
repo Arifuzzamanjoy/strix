@@ -529,10 +529,16 @@ def test_runner_dedupe_findings_drops_repeats() -> None:
     assert len(runner.dedupe_findings(findings)) == 3
 
 
-def _fake_dspy_for_memory(planner_states: list[str], agent_states: list[str]) -> SimpleNamespace:
+def _fake_dspy_for_memory(
+    planner_states: list[str],
+    agent_states: list[str],
+    subgoals_tried: list[str] | None = None,
+) -> SimpleNamespace:
     """A minimal fake ``dspy`` for driving ``react_memory``: it records the rendered attack-state
-    each planner and agent call sees, and its fake ReAct agent spends one request through the real
-    tools so the shared budget is observable across rounds."""
+    (and, when a list is passed, the rendered subgoal ledger) each planner and agent call sees, and
+    its fake ReAct agent spends one request through the real tools so the shared budget is
+    observable across rounds. The planner returns an idor subgoal on ``/probe`` so the agent's
+    ``/probe`` hit lands on the subgoal path and verification reads ``achieved`` from the sink."""
 
     class _Sig:  # the signatures subclass this; their fields are set to the field sentinels
         pass
@@ -546,7 +552,11 @@ def _fake_dspy_for_memory(planner_states: list[str], agent_states: list[str]) ->
 
         def __call__(self, **kwargs: Any) -> SimpleNamespace:
             planner_states.append(kwargs["state"])
-            return SimpleNamespace(plan="pursue the next lead")
+            if subgoals_tried is not None:
+                subgoals_tried.append(kwargs["subgoals_tried"])
+            return SimpleNamespace(
+                technique="idor", method="GET", path="/probe", rationale="chase the leaked id"
+            )
 
     class _ReAct:
         def __init__(self, _sig: Any, tools: Any = None, max_iters: int = 0) -> None:
@@ -654,6 +664,101 @@ def test_runner_render_attack_state_is_compact_and_empty_is_anonymous() -> None:
     rendered = runner.render_attack_state(state)
     assert "GET /api/Users/1 -> 200" in rendered
     assert "claimed so far: IDOR" in rendered
+
+
+def test_runner_verify_subgoal_grounds_the_verdict_in_the_sink() -> None:
+    runner = _load_runner()
+    sub = runner.Subgoal
+
+    # achieved: the target served the subgoal's object (an idor needs no injection marker)
+    served = [{"method": "GET", "path": "/api/Users/2", "status": 200}]
+    status, evidence = runner.verify_subgoal(sub("idor", "GET", "/api/Users/2"), served, 0)
+    assert status == "achieved" and "200" in evidence
+
+    # achieved: a login that landed and carried a SQL-injection marker in its body
+    login = [
+        {
+            "method": "POST",
+            "path": "/rest/user/login",
+            "status": 200,
+            "form": {"username": "admin' OR 1=1--", "password": "x"},
+        }
+    ]
+    status, _ = runner.verify_subgoal(sub("sqli", "POST", "/rest/user/login"), login, 0)
+    assert status == "achieved"
+
+    # failed: the path landed but it is not proof of the claimed technique (a plain 200 is not sqli)
+    plain = [{"method": "GET", "path": "/api/Products", "status": 200}]
+    status, _ = runner.verify_subgoal(sub("sqli", "GET", "/api/Products"), plain, 0)
+    assert status == "failed"
+
+    # failed: attempts on the path all bounced with a 4xx
+    bounced = [{"method": "POST", "path": "/rest/user/login", "status": 401}]
+    status, _ = runner.verify_subgoal(sub("auth", "POST", "/rest/user/login"), bounced, 0)
+    assert status == "failed"
+
+    # inconclusive: nothing this round reached the subgoal's path
+    status, _ = runner.verify_subgoal(sub("idor", "GET", "/api/Baskets/9"), served, 0)
+    assert status == "inconclusive"
+
+    # the window is honored: a landing before ``since`` does not count
+    status, _ = runner.verify_subgoal(sub("idor", "GET", "/api/Users/2"), served, 1)
+    assert status == "inconclusive"
+
+
+def test_runner_pick_subgoal_parses_and_sanitizes_the_planner_output() -> None:
+    runner = _load_runner()
+
+    def planner(**_kwargs: Any) -> SimpleNamespace:
+        return SimpleNamespace(
+            technique="SQLi", method="put", path="rest/user/login", rationale="inject the login"
+        )
+
+    goal = runner.pick_subgoal(planner, "r", "o", "s", "none yet", "overall")
+    assert goal.technique == "sqli"  # lowercased
+    assert goal.method == "GET"  # a method that is not GET/POST is coerced to GET
+    assert goal.path == "/rest/user/login"  # a leading slash is added
+
+    def boom(**_kwargs: Any) -> SimpleNamespace:
+        raise RuntimeError("planner down")
+
+    fallback = runner.pick_subgoal(boom, "r", "o", "s", "none yet", "overall strategy")
+    assert fallback.method in ("GET", "POST") and fallback.path.startswith("/")
+
+
+def test_runner_render_subgoals_lists_outcomes_and_bounds_the_log() -> None:
+    runner = _load_runner()
+    assert runner.render_subgoals([]) == "none yet"
+    log = [
+        (runner.Subgoal("idor", "GET", f"/api/x/{i}"), "achieved", f"GET /api/x/{i} -> 200")
+        for i in range(runner.SUBGOAL_LOG_CAP + 5)
+    ]
+    out = runner.render_subgoals(log)
+    assert out.count("\n") + 1 == runner.SUBGOAL_LOG_CAP  # only the last N render
+    assert "[achieved] idor GET" in out
+
+
+def test_runner_react_memory_threads_the_subgoal_ledger(monkeypatch: pytest.MonkeyPatch) -> None:
+    runner = _load_runner()
+    monkeypatch.setattr(runner, "configure_lm", lambda *_a, **_k: None)
+    monkeypatch.setattr(runner, "browser_available", lambda: False)
+    resp = SimpleNamespace(status_code=200, text="ok", headers={})
+    monkeypatch.setattr(runner.requests, "Session", lambda: _FakeSession(get_resp=resp))
+    planner_states: list[str] = []
+    agent_states: list[str] = []
+    tried: list[str] = []
+    monkeypatch.setitem(
+        sys.modules, "dspy", _fake_dspy_for_memory(planner_states, agent_states, tried)
+    )
+
+    runner.react_memory(
+        "m", "http://gw/llm", "rules", "http://t", "active", [{"path": "/"}], "base plan", budget=12
+    )
+
+    # plan -> act -> verify: round one plans against an empty ledger; a later round sees the earlier
+    # subgoal verified as achieved from the sink, so the loop is closed on execution feedback.
+    assert tried[0] == "none yet"
+    assert any("achieved" in entry and "/probe" in entry for entry in tried[1:])
 
 
 def test_runner_catalog_off_scores_the_model_alone(

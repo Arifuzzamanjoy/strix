@@ -1006,6 +1006,130 @@ def render_attack_state(state: AttackState) -> str:
     return "\n".join(lines)
 
 
+# The plan -> act -> verify loop the memory agent runs on top of the attack state. Rather than one
+# free-text plan a round, the planner commits to a single concrete subgoal (a technique against one
+# method and path), the agent makes one focused attempt, and the outcome is verified against the
+# requests the target actually served, not the agent's own say-so. The SOTA autonomous-pentest
+# agents decompose the task into verifiable subgoals and close the loop on execution feedback:
+# PentestLLMAgent plans over a task-dependency graph of subtasks
+# (IJCAI 2026, https://www.ijcai.org/proceedings/2026/0725.pdf); CurriculumPT runs an analysis step
+# that decides whether a subgoal was achieved and a replan step on failure
+# (MDPI Appl. Sci. 15(16):9096, https://www.mdpi.com/2076-3417/15/16/9096); the "Hackers or
+# Hallucinators?" survey classes the strongest planners as graph-based with a closed loop on
+# execution feedback (arXiv:2604.05719); and ATOBench shows an agent that trusts its own verdict
+# mis-verifies when the target's evidence lies (arXiv:2608.12996), so the check here reads the sink.
+# One focused attempt a round keeps the request budget identical to plain ReAct, so a before/after
+# isolates the loop and not extra traffic. See DSPY_MEMORY.md.
+SUBGOAL_LOG_CAP = 8
+# Techniques whose success shows as a marker in the request we can match on; a subgoal outside this
+# set (idor, a forced browse) is judged achieved by the target serving its object at all.
+KNOWN_TECHNIQUES = frozenset({"sqli", "path-traversal", "xss", "auth", "state-change"})
+
+
+@dataclass
+class Subgoal:
+    """One concrete next move the planner commits to: a technique against a method and path."""
+
+    technique: str
+    method: str
+    path: str
+    rationale: str = ""
+
+
+def pick_subgoal(
+    planner: object,
+    rules: str,
+    observations: str,
+    state: str,
+    subgoals_tried: str,
+    instruction: str,
+) -> Subgoal:
+    """Call the planner for the next subgoal and sanitize its fields into a :class:`Subgoal`.
+
+    A planner failure falls back to a generic probe of the site root so the round still acts, the
+    same way the free-text planner fell back to the base instruction.
+    """
+    try:
+        out = planner(  # type: ignore[operator]
+            rules=rules,
+            observations=observations,
+            state=state,
+            subgoals_tried=subgoals_tried,
+            instruction=instruction,
+        )
+    except Exception:
+        return Subgoal("auth", "GET", "/", instruction[:120])
+    technique = str(getattr(out, "technique", "") or "auth").strip().lower()[:40]
+    method = str(getattr(out, "method", "GET") or "GET").strip().upper()
+    if method not in ("GET", "POST"):
+        method = "GET"
+    path = str(getattr(out, "path", "/") or "/").strip()
+    if not path.startswith("/"):
+        path = "/" + path
+    rationale = str(getattr(out, "rationale", "") or "").strip()[:200]
+    return Subgoal(technique, method, path[:200], rationale)
+
+
+def _subgoal_result_match(goal_path: str, result: dict[str, object]) -> bool:
+    """True when a result's path is on the subgoal's path, compared by shared path segments."""
+
+    def segs(path: str) -> list[str]:
+        head = str(path).split("?")[0].split("{")[0]
+        return [s for s in head.strip("/").lower().split("/") if s]
+
+    goal_segs = segs(goal_path)
+    result_segs = segs(str(result.get("path", "")))
+    if not goal_segs or not result_segs:
+        return False
+    shared = min(len(goal_segs), len(result_segs))
+    return goal_segs[:shared] == result_segs[:shared]
+
+
+def verify_subgoal(goal: Subgoal, sink: list[dict[str, object]], since: int) -> tuple[str, str]:
+    """Judge this round's subgoal against what the target served, not the agent's claim.
+
+    Reads only the requests added this round (``sink[since:]``). ``achieved`` when a request on the
+    subgoal's path landed (the target acted on it, ``< 400`` or ``>= 500``) and, for a technique
+    whose payload is observable, that request carried the technique's marker; ``failed`` when the
+    path was hit but nothing landed for it; ``inconclusive`` when the agent never reached the path.
+    Grounding the check in the sink is the ATOBench lesson that an agent's verdict is unreliable.
+    """
+    new = sink[since:]
+    touched = [item for item in new if _subgoal_result_match(goal.path, item)]
+    if not touched:
+        return "inconclusive", f"no request reached {goal.path}"
+    technique = goal.technique.lower()
+    for item in touched:
+        status = item.get("status")
+        if not (isinstance(status, int) and (status < 400 or status >= 500)):
+            continue
+        payload = ""
+        form = item.get("form")
+        if isinstance(form, dict):
+            payload = " ".join(str(value) for value in form.values())
+        category = _attack_category(str(item.get("method", "")), str(item.get("path", "")), payload)
+        if technique not in KNOWN_TECHNIQUES or category == technique:
+            return "achieved", f"{item.get('method')} {item.get('path')} -> {status}"
+    return "failed", f"{len(touched)} attempt(s) on {goal.path} did not land the {goal.technique}"
+
+
+def render_subgoal(goal: Subgoal) -> str:
+    """The one-line focus handed to the agent for this round."""
+    line = f"{goal.technique} via {goal.method} {goal.path}"
+    return f"{line}: {goal.rationale}" if goal.rationale else line
+
+
+def render_subgoals(log: list[tuple[Subgoal, str, str]]) -> str:
+    """A compact view of the subgoals tried and how each verified, for the planner prompt."""
+    if not log:
+        return "none yet"
+    lines = []
+    for goal, status, evidence in log[-SUBGOAL_LOG_CAP:]:
+        tail = f": {evidence}" if evidence else ""
+        lines.append(f"- [{status}] {goal.technique} {goal.method} {goal.path}{tail}")
+    return "\n".join(lines)
+
+
 def react_memory(
     model: str,
     api_base: str,
@@ -1016,19 +1140,22 @@ def react_memory(
     instruction: str,
     budget: int,
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
-    """Memory + chaining + planning on top of the ReAct loop (``reason=memory``).
+    """A plan -> act -> verify loop with memory and chaining on top of ReAct (``reason=memory``).
 
     What differs from :func:`react`: the agent keeps a structured :class:`AttackState` of the
     target's attack surface, and the loop runs in ``MEMORY_ROUNDS`` short rounds against one shared
-    request budget. Between rounds a planning step re-reads a compact view of the state and writes
-    the next round's focus, so a discovery in one round (a login, a leaked id, a reflected
-    parameter, a category not yet tried) seeds a concrete follow-up in the next. The tools, the
-    session (its cookie jar and carried token persist across rounds) and the request budget are
-    exactly :func:`react`'s, and the planning passes spend tokens, not target requests, so a
-    before/after against :func:`react` isolates the memory/chaining/planning architecture and
-    nothing else. The state is the structured store the SOTA agents keep outside the model context
-    rather than the flat growing transcript; see the note above :class:`AttackState` and
-    ``DSPY_MEMORY.md``.
+    request budget. Each round is plan -> act -> verify: the planner picks one concrete
+    :class:`Subgoal` (a technique against a method and path) from the state and the ledger of
+    subgoals already tried, the agent makes one focused attempt at it, and :func:`verify_subgoal`
+    judges the outcome against the requests the target actually served. The verdict (achieved,
+    failed, inconclusive) is fed back through the ledger, so the next round builds on a win, turns
+    off a failure, and does not repeat an achieved move. The tools, the session (its cookie jar and
+    carried token persist across rounds) and the request budget are exactly :func:`react`'s, the
+    planning passes spend tokens not target requests, and verification reads the sink rather
+    than issuing new requests, so a before/after against :func:`react` isolates the loop and nothing
+    else. The state and the subgoal loop are the structured store and the verifiable-subgoal
+    decomposition the SOTA agents use in place of a flat growing transcript; see the notes above
+    :class:`AttackState` and :class:`Subgoal`, and ``DSPY_MEMORY.md``.
     """
     import dspy  # noqa: PLC0415  (present only in the agent image)
 
@@ -1038,27 +1165,35 @@ def react_memory(
     left = [max(0, budget)]  # shared across rounds; checked between them
     get_tool, post_tool, browse_tool, interact_tool = http_tools(base, mode, budget, sink, left)
 
-    class Plan(dspy.Signature):
-        """Choose the next concrete moves, given the recon and the attack-surface state mapped so
-        far this run. Build on the state: if it shows you are logged in or holding a token, read a
-        protected resource; if it shows another user's id, reach that user's object; if it shows an
-        input or an error-leaking parameter, inject it; prefer a category not yet in the tried list
-        over repeating one. Name concrete paths and methods, and prefer a move that builds on the
-        state over starting over. Keep it to a few lines."""
+    class PickSubgoal(dspy.Signature):
+        """Pick the single next subgoal to attempt, given the recon, the attack-surface state, and
+        the subgoals already tried this run with how each was verified. Choose one concrete move: a
+        technique (sqli, idor, auth, xss, path-traversal, state-change) against one method and path,
+        for example a SQL injection on the login POST, or an IDOR on another user's basket. Build on
+        the state: if it shows you are logged in or hold a token, read a protected resource; if it
+        shows another user's id, reach that user's object; if it shows an input, inject it. Do not
+        pick a subgoal already marked achieved; if one is marked failed, switch the technique or the
+        path instead of retrying it unchanged; prefer a technique not yet in the tried list. One
+        focused attempt, not a broad sweep."""
 
         rules: str = dspy.InputField()
         observations: str = dspy.InputField(desc="read-only recon already done")
         state: str = dspy.InputField(desc="the attack-surface state mapped so far this run")
+        subgoals_tried: str = dspy.InputField(desc="subgoals tried so far and their verdicts")
         instruction: str = dspy.InputField(desc="the overall strategy to serve")
-        plan: str = dspy.OutputField(desc="the next concrete steps to try")
+        technique: str = dspy.OutputField(desc="attack class, e.g. sqli, idor, auth, xss")
+        method: str = dspy.OutputField(desc="GET or POST")
+        path: str = dspy.OutputField(desc="the one concrete target path for this attempt")
+        rationale: str = dspy.OutputField(desc="one line: why this subgoal is next")
 
     class Investigate(dspy.Signature):
         """Investigate the authorized target for exploitable weaknesses by calling the tools,
-        following the plan for this round. Observe each response and adapt: you see the status, any
-        redirect Location (redirects are not followed, so a bounce to a login page shows as a 3xx,
-        not a 200), and the response body. The session persists across calls and across rounds, so
-        a login or an account you registered in an earlier round is still in force — build on the
-        state you are given rather than repeating it. To reach an authenticated surface, log in
+        making one focused attempt at the single subgoal named in the plan. Observe each response
+        and adapt: you see the status, redirect Location (redirects are not followed, so a bounce
+        to a login page shows as a 3xx, not a 200), and the response body. The session persists
+        across calls and across rounds, so a login or an account you registered in an earlier round
+        is still in force, so build on the state you are given rather than repeating it. To reach an
+        authenticated surface, log in
         (``http_post`` with credentials or a SQL-injection in the username; the token it returns is
         carried automatically); if there is no account, register one through the sign-up form
         (``http_post`` with ``form=True``), reading the form's fields and rules first. Prefer
@@ -1066,7 +1201,7 @@ def react_memory(
         client-side ones (reflected or stored XSS), where a JavaScript dialog firing is the proof.
         When done, report the weaknesses you demonstrated this round."""
 
-        plan: str = dspy.InputField(desc="the focus for this round")
+        plan: str = dspy.InputField(desc="the single subgoal to attempt this round")
         rules: str = dspy.InputField()
         state: str = dspy.InputField(desc="the attack-surface state mapped so far; build on it")
         findings: str = dspy.OutputField(desc="a JSON list of {title, severity, evidence}")
@@ -1074,29 +1209,24 @@ def react_memory(
     tools = [get_tool, post_tool]
     if browser_available():
         tools += [browse_tool, interact_tool]
-    planner = dspy.Predict(Plan)
+    planner = dspy.Predict(PickSubgoal)
     agent = dspy.ReAct(Investigate, tools=tools, max_iters=max(2, budget // MEMORY_ROUNDS))
 
     obs_text = json.dumps(observations)[:6000]
     state = AttackState()
     claimed: list[dict[str, object]] = []
+    subgoal_log: list[tuple[Subgoal, str, str]] = []
     for _round in range(MEMORY_ROUNDS):
         if left[0] <= 0:
             break  # the shared request budget is spent; another round would only no-op
         view = render_attack_state(state)
-        try:
-            plan = str(
-                planner(
-                    rules=rules,
-                    observations=obs_text,
-                    state=view,
-                    instruction=instruction,
-                ).plan
-            )
-        except Exception:  # a failed planning call falls back to the base strategy for this round
-            plan = instruction
-        result = agent(plan=plan, rules=rules, state=view)
+        tried = render_subgoals(subgoal_log)
+        goal = pick_subgoal(planner, rules, obs_text, view, tried, instruction)
+        before = len(sink)  # verify judges only the requests this attempt adds
+        result = agent(plan=render_subgoal(goal), rules=rules, state=view)
         claimed += parse_findings(str(result.findings))
+        status, evidence = verify_subgoal(goal, sink, before)
+        subgoal_log.append((goal, status, evidence))
         state = build_attack_state(sink, claimed)  # rebuild from what landed + what was claimed
     findings = dedupe_findings(claimed) + attack_findings(sink)
     return findings, sink
