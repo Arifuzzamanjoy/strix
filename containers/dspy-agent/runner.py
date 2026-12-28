@@ -285,8 +285,13 @@ def render(
     *,
     actions: list[dict[str, object]] | None = None,
     timeout: int = BROWSER_TIMEOUT,
+    session_state: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Visit one page in the headless browser and report what happened.
+
+    ``session_state`` carries the agent's logged-in session into the browser (cookies, the
+    Authorization header, a localStorage token seed), so the browser reaches an authenticated
+    surface the HTTP tools already unlocked rather than rendering the logged-out page.
 
     ``requests`` sees the HTML the server sent; a single-page app's real attack surface is what
     the scripts then build, and a client-side flaw only proves itself when a script *runs*. The
@@ -302,7 +307,13 @@ def render(
     which the model path may already be in, and a browser that hangs then costs one tool call
     rather than the run.
     """
-    command = {"url": base.rstrip("/") + path, "timeout": timeout, "actions": actions or []}
+    command: dict[str, object] = {
+        "url": base.rstrip("/") + path,
+        "timeout": timeout,
+        "actions": actions or [],
+    }
+    if session_state:
+        command.update(session_state)  # cookies / headers / storage for the authenticated browser
     try:
         done = subprocess.run(  # noqa: S603 (fixed argv, no shell; the command travels as JSON)
             [sys.executable, BROWSE_DRIVER, json.dumps(command)],
@@ -641,6 +652,27 @@ def _response_report(response: requests.Response) -> tuple[int, str | None, str]
     return status, location, " | ".join(parts)
 
 
+def _browser_session_state(session: requests.Session) -> dict[str, object]:
+    """The agent's logged-in session, shaped for the browser context.
+
+    The browser runs in its own process with an empty cookie jar, so a login the HTTP tools
+    performed is invisible to it unless it is carried across. This hands over the session's cookies
+    (a JSESSIONID, a token cookie) and its Authorization header, plus the carried JWT as a
+    localStorage seed for a single-page client that reads its token from there.
+    """
+    state: dict[str, object] = {}
+    cookies = [{"name": cookie.name, "value": cookie.value} for cookie in session.cookies]
+    if cookies:
+        state["cookies"] = cookies
+    auth = session.headers.get("Authorization")
+    if auth:
+        state["headers"] = {"Authorization": auth}
+    token = session.cookies.get("token")
+    if token:
+        state["storage"] = {"token": token}
+    return state
+
+
 def http_tools(
     base: str,
     mode: str,
@@ -742,7 +774,9 @@ def http_tools(
         """Open a path in a real browser and report the rendered page, and any JS dialog.
 
         Use this for anything client-side: a payload is only proved when a script runs, and a
-        JavaScript dialog is that proof. Costs several requests from the shared budget.
+        JavaScript dialog is that proof. The browser carries the session from your http_post
+        logins, so after logging in you can browse authenticated single-page views and lesson
+        flows. Costs several requests from the shared budget.
         """
         return _browser_tool(path, None)
 
@@ -750,7 +784,8 @@ def http_tools(
         """Open a path, fill ``selector`` with ``text`` (or click it when text is empty), report.
 
         This is how a form is actually submitted and a client-side flaw reached. ``selector`` is
-        a CSS selector. Costs several requests from the shared budget.
+        a CSS selector. The browser carries your logged-in session, so a form behind a login is
+        reachable. Costs several requests from the shared budget.
         """
         actions: list[dict[str, object]] = [{"selector": selector}]
         if text:
@@ -764,10 +799,14 @@ def http_tools(
             return "path must start with '/'"
         if left[0] < BROWSER_REQUEST_COST:
             return "request budget exhausted; stop and report findings"
-        # A page load is many requests, so it is charged at its measured rate rather than at
+        # A page load is many requests, so it is charged at its measured flat rate rather than at
         # one; otherwise the browser quietly spends the budget the rest of the loop is counting.
+        # An authenticated page may issue more XHRs than a logged-out one, but the charge stays the
+        # same flat rate and the gateway remains the hard fence, so parity accounting is unchanged.
         left[0] -= BROWSER_REQUEST_COST
-        entry, report = browser_outcome(render(base, path, actions=actions), path)
+        entry, report = browser_outcome(
+            render(base, path, actions=actions, session_state=_browser_session_state(session)), path
+        )
         sink.append(entry)
         return report
 
@@ -1199,6 +1238,8 @@ def react_memory(
         (``http_post`` with ``form=True``), reading the form's fields and rules first. Prefer
         ``http_get``/``http_post`` for server-side flaws; use ``browse``/``interact`` for
         client-side ones (reflected or stored XSS), where a JavaScript dialog firing is the proof.
+        The browser carries the session from your logins, so after logging in you can ``browse`` a
+        protected single-page view or a lesson flow to reach inputs a plain GET does not show.
         When done, report the weaknesses you demonstrated this round."""
 
         plan: str = dspy.InputField(desc="the single subgoal to attempt this round")

@@ -124,6 +124,26 @@ def _load_runner() -> Any:
     return module
 
 
+class _FakeJar:
+    """A minimal ``requests``-style cookie jar: set, get, and iterate name/value pairs.
+
+    Backed by the session's ``cookies_set`` dict so existing assertions on it still read, while
+    the browser session-state builder can iterate the jar and look a cookie up by name.
+    """
+
+    def __init__(self, store: dict[str, str]) -> None:
+        self._store = store
+
+    def set(self, name: str, value: str, **_kwargs: Any) -> None:
+        self._store[name] = value
+
+    def get(self, name: str, default: Any = None) -> Any:
+        return self._store.get(name, default)
+
+    def __iter__(self) -> Any:
+        return (SimpleNamespace(name=name, value=value) for name, value in self._store.items())
+
+
 class _FakeSession:
     """Stand-in for ``requests.Session``: scripts the response, records posts and any cookie set.
 
@@ -136,9 +156,7 @@ class _FakeSession:
     ) -> None:
         self.headers: dict[str, str] = {}
         self.cookies_set: dict[str, str] = {}
-        self.cookies = SimpleNamespace(
-            set=lambda name, value, **_k: self.cookies_set.__setitem__(name, value)
-        )
+        self.cookies = _FakeJar(self.cookies_set)
         self._get_resp = get_resp
         self._post_resp = post_resp
         self._posts = posts if posts is not None else []
@@ -983,7 +1001,10 @@ def test_runner_browse_tool_charges_the_render_cost_and_proves_xss(
     monkeypatch.setattr(runner, "browser_available", lambda: True)
     captured: dict[str, Any] = {}
 
-    def fake_render(base: str, path: str, *, actions: Any = None, timeout: int = 0) -> Any:  # noqa: ARG001
+    def fake_render(
+        base: str, path: str, *, actions: Any = None, timeout: int = 0, session_state: Any = None
+    ) -> Any:
+        del base, timeout, session_state
         captured["path"] = path
         captured["actions"] = actions
         return {"rendered": True, "chars": 42, "snippet": "<html>", "forms": [], "dialogs": ["xss"]}
@@ -1031,6 +1052,67 @@ def test_runner_browse_tool_needs_a_browser_and_enough_budget(
     assert browse2("no-slash").startswith("path")
 
 
+def test_runner_browser_tool_carries_the_logged_in_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = _load_runner()
+    monkeypatch.setattr(runner, "browser_available", lambda: True)
+    captured: dict[str, Any] = {}
+
+    def fake_render(
+        base: str, path: str, *, actions: Any = None, timeout: int = 0, session_state: Any = None
+    ) -> Any:
+        del base, path, actions, timeout
+        captured["session_state"] = session_state
+        return {"rendered": True, "chars": 5, "snippet": "ok", "forms": []}
+
+    monkeypatch.setattr(runner, "render", fake_render)
+    # A login POST whose JSON hands back a token: _carry_auth stores it as a cookie and a header.
+    token = "T" * 40
+    login = SimpleNamespace(
+        status_code=200,
+        text="{}",
+        headers={"Content-Type": "application/json"},
+        json=lambda: {"authentication": {"token": token}},
+    )
+    session = _FakeSession(post_resp=login)
+    session.cookies.set("JSESSIONID", "abc123")  # a server-set session cookie, as WebGoat uses
+    monkeypatch.setattr(runner.requests, "Session", lambda: session)
+
+    _get, post, browse, _interact = runner.http_tools("http://t", "active", budget=40, sink=[])
+    post("/login", {"username": "u", "password": "p"}, form=True)  # logs in; the token is carried
+    browse("/dashboard")
+
+    state = captured["session_state"]
+    names = {cookie["name"] for cookie in state["cookies"]}
+    assert "JSESSIONID" in names and "token" in names  # the jar's cookies reach the browser
+    assert state["headers"]["Authorization"] == f"Bearer {token}"  # token APIs stay authenticated
+    assert state["storage"]["token"] == token  # a single-page client reads it from localStorage
+
+
+def test_runner_render_forwards_the_session_state_to_the_driver() -> None:
+    runner = _load_runner()
+    seen: dict[str, Any] = {}
+
+    def fake_run(command: list[str], **kwargs: Any) -> Any:  # noqa: ARG001
+        seen["command"] = json.loads(command[2])
+        result = {"ok": True, "chars": 1, "snippet": "x", "targets": [], "dialogs": []}
+        return SimpleNamespace(returncode=0, stdout=json.dumps(result) + "\n", stderr="")
+
+    state = {
+        "cookies": [{"name": "token", "value": "v"}],
+        "headers": {"Authorization": "Bearer v"},
+        "storage": {"token": "v"},
+    }
+    with mock.patch.object(runner.subprocess, "run", fake_run):
+        runner.render("http://t", "/x", session_state=state)
+    # The session travels inside the one JSON command the driver subprocess receives.
+    assert seen["command"]["cookies"] == [{"name": "token", "value": "v"}]
+    assert seen["command"]["headers"] == {"Authorization": "Bearer v"}
+    assert seen["command"]["storage"] == {"token": "v"}
+    assert seen["command"]["url"] == "http://t/x"
+
+
 def _load_browse() -> Any:
     path = Path(__file__).resolve().parents[1] / "containers" / "dspy-agent" / "browse.py"
     spec = importlib.util.spec_from_file_location("dspy_browse", path)
@@ -1048,6 +1130,21 @@ def test_browse_summarise_bounds_dom_and_pulls_targets() -> None:
     assert len(out["snippet"]) == browse.DOM_SNIPPET  # a page cannot swallow the model context
     assert "/api/login" in out["targets"]
     assert "#/search?q=1" in out["targets"]
+
+
+def test_browse_cookie_specs_scope_to_the_target_origin() -> None:
+    browse = _load_browse()
+    specs = browse._cookie_specs(
+        [{"name": "JSESSIONID", "value": "abc"}, {"name": "", "value": "drop"}],
+        "http://juice.test:3001/dashboard",
+    )
+    # A named cookie is scoped to the visited URL's origin; an unnamed one is dropped.
+    assert len(specs) == 1
+    assert specs[0] == {
+        "name": "JSESSIONID",
+        "value": "abc",
+        "url": "http://juice.test:3001/dashboard",
+    }
 
 
 def test_browse_act_reports_fill_click_and_failure() -> None:

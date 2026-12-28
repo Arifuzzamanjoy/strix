@@ -59,6 +59,16 @@ def summarise(dom: str) -> dict[str, Any]:
     }
 
 
+def _cookie_specs(cookies: list[Any], url: str) -> list[dict[str, str]]:
+    """Playwright cookie specs scoped to the target origin, from the session's name/value pairs."""
+    specs: list[dict[str, str]] = []
+    for cookie in cookies:
+        name = str(cookie.get("name") or "")
+        if name:
+            specs.append({"name": name, "value": str(cookie.get("value") or ""), "url": url})
+    return specs
+
+
 def _writable_tmpdir() -> str:
     """A temp dir on the one writable mount, for Playwright's driver.
 
@@ -83,6 +93,9 @@ def visit(command: dict[str, Any]) -> dict[str, Any]:
     url = str(command["url"])
     actions = command.get("actions") or []
     timeout = int(command.get("timeout") or DEFAULT_TIMEOUT)
+    cookies = command.get("cookies") or []
+    headers = command.get("headers") or {}
+    storage = command.get("storage") or {}
     dialogs: list[str] = []
     console: list[str] = []
     acted: list[str] = []
@@ -90,7 +103,24 @@ def visit(command: dict[str, Any]) -> dict[str, Any]:
     with sync_playwright() as driver:
         browser = driver.chromium.launch(executable_path=CHROMIUM, args=list(LAUNCH_ARGS))
         try:
-            page = browser.new_page()
+            # A fresh browser starts logged out. Carry the agent's authenticated session in so the
+            # single-page app and the lesson flows render as the logged-in user rather than the
+            # login page: the cookies the HTTP tools collected (a JSESSIONID, a token cookie), the
+            # Authorization header for a token API, and a localStorage seed for a client that keeps
+            # its JWT there (Juice Shop). Without this the browser cannot reach an authenticated
+            # surface the HTTP tools have already unlocked.
+            context = browser.new_context()
+            if headers:
+                context.set_extra_http_headers({str(k): str(v) for k, v in headers.items()})
+            if cookies:
+                context.add_cookies(_cookie_specs(cookies, url))
+            if storage:
+                seed = "".join(
+                    f"localStorage.setItem({json.dumps(str(k))},{json.dumps(str(v))});"
+                    for k, v in storage.items()
+                )
+                context.add_init_script(f"try{{{seed}}}catch(e){{}}")
+            page = context.new_page()
             # A dialog is the proof that a script ran. Dismiss it so the page keeps going, and
             # keep its text: for a payload like alert(`xss`) that text is the evidence.
             page.on("dialog", lambda d: (dialogs.append(d.message), d.dismiss()))
