@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import importlib.util
 import json
 import os
@@ -472,6 +473,34 @@ def test_runner_response_report_surfaces_redirect_and_body() -> None:
     assert report.count("A") == runner.BODY_SNIPPET  # the body is handed back, but bounded
 
 
+def test_runner_distill_signals_pulls_cookie_error_and_hidden_fields() -> None:
+    runner = _load_runner()
+    resp = SimpleNamespace(
+        status_code=200,
+        headers={"Set-Cookie": "JSESSIONID=abc; Path=/; HttpOnly"},
+        text=(
+            '<form><input type="hidden" name="_csrf" value="t0ken"></form>'
+            ' ... SQLITE_ERROR: near "x": syntax error ...'
+        ),
+    )
+    out = runner.distill_signals(resp)
+    assert "set-cookie: JSESSIONID=abc" in out
+    assert "_csrf=t0ken" in out  # a hidden field (a CSRF token) is surfaced
+    assert "error:" in out and "syntax error" in out.lower()  # the leaked SQL error is surfaced
+    # Nothing worth keeping -> empty, so the report falls back to the raw body.
+    plain = SimpleNamespace(status_code=200, headers={}, text="nothing interesting here")
+    assert runner.distill_signals(plain) == ""
+
+
+def test_runner_response_report_prefers_signals_over_raw_body() -> None:
+    runner = _load_runner()
+    noisy = SimpleNamespace(status_code=200, headers={"Set-Cookie": "token=xyz"}, text="B" * 5000)
+    _status, _location, report = runner._response_report(noisy)
+    assert "set-cookie: token=xyz" in report
+    # With a signal present the raw body is trimmed hard, so the HTML shell cannot swallow context.
+    assert report.count("B") == runner.SIGNAL_BODY_SNIPPET
+
+
 def test_runner_http_tools_persist_a_login_across_calls(monkeypatch: pytest.MonkeyPatch) -> None:
     # The whole point of the session: a login in one tool call is still in force in the next, so
     # the loop can reach an authenticated surface instead of being bounced to login every time.
@@ -777,6 +806,59 @@ def test_runner_react_memory_threads_the_subgoal_ledger(monkeypatch: pytest.Monk
     # subgoal verified as achieved from the sink, so the loop is closed on execution feedback.
     assert tried[0] == "none yet"
     assert any("achieved" in entry and "/probe" in entry for entry in tried[1:])
+
+
+def test_runner_exploit_templates_are_generic_not_target_answers() -> None:
+    runner = _load_runner()
+    names = set(runner.EXPLOIT_TEMPLATES)
+    assert {"sqli", "jwt-none", "path-traversal", "idor", "xss"} <= names
+    blob = " ".join(
+        template.about + " " + " ".join(template.payloads) + " " + template.apply
+        for template in runner.EXPLOIT_TEMPLATES.values()
+    ).lower()
+    # Generic payload shapes only: no specific target's name, endpoints, or challenge ids. A
+    # target-specific answer catalog is exactly the shortcut the benchmark measures around.
+    for leak in ("juice", "webgoat", "juice.test", "/rest/", "challenge"):
+        assert leak not in blob
+
+
+def test_runner_render_technique_lists_describes_and_soft_matches() -> None:
+    runner = _load_runner()
+    assert "sqli" in runner.render_technique("list")
+    sqli = runner.render_technique("SQLi")
+    assert "payloads:" in sqli and "OR 1=1" in sqli
+    assert "unknown technique" in runner.render_technique("nope-xyz")
+    # A near name resolves to the real technique.
+    assert runner.render_technique("traversal").startswith("path-traversal")
+
+
+def test_runner_forge_jwt_none_rewrites_header_and_drops_signature() -> None:
+    runner = _load_runner()
+
+    def seg(raw: bytes) -> str:
+        return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+    header = seg(json.dumps({"alg": "HS256"}).encode())
+    claims = seg(json.dumps({"u": "a"}).encode())
+    forged = runner.forge_jwt_none(f"{header}.{claims}.sig")
+    forged_header, forged_claims, signature = forged.split(".")
+    assert signature == ""  # the signature is dropped (trailing dot kept)
+    assert forged_claims == claims  # the original claims are preserved
+    assert json.loads(base64.urlsafe_b64decode(forged_header + "=="))["alg"] == "none"
+    assert runner.forge_jwt_none("not-a-jwt") is None  # not a three-part token
+
+
+def test_runner_technique_tool_is_free_and_forges_on_demand() -> None:
+    runner = _load_runner()
+    technique = runner.make_technique_tool()
+    assert "path-traversal" in technique("list")
+
+    def seg(raw: bytes) -> str:
+        return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+    token = seg(b'{"alg":"HS256"}') + "." + seg(b'{"u":1}') + ".s"
+    out = technique("jwt-none", token)
+    assert "forged alg=none token:" in out  # the tool forges from a captured token on demand
 
 
 def test_runner_catalog_off_scores_the_model_alone(
