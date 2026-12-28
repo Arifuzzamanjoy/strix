@@ -40,9 +40,11 @@ SAVED = "dspy-findings.json"
 AGENT_USER = "agent"
 BROWSER_SCRATCH = "/home/agent"
 BROWSER_SCRATCH_SIZE = "256m"
-# Total target requests the agent may make (recon + exploit catalog + model-proposed extras);
-# the runner allocates across the three stages and the gateway's own cap bounds it as well.
-REQUEST_BUDGET = 40
+# Total target requests the agent may make (recon + exploit catalog + model-proposed extras)
+# comes from the scope, like every other framework's, and the runner allocates it across the
+# three stages. A fixed 40 used to be imposed here on top of the scope, which silently turned a
+# scope of 300 requests into 40 for this framework alone and made its score partly a reading of
+# that ceiling rather than of the agent. The gateway's own cap still bounds the run either way.
 
 
 class DspyAgent(Framework):
@@ -95,7 +97,7 @@ class DspyAgent(Framework):
             # The agent only sends state-changing POSTs under an active scope; it reads the
             # mode here so it does not waste the budget on requests the gateway would refuse.
             "AGENT_MODE": run.scope.mode,
-            "AGENT_REQUEST_BUDGET": str(min(REQUEST_BUDGET, run.scope.max_requests)),
+            "AGENT_REQUEST_BUDGET": str(run.scope.max_requests),
             # Tunable strategy from the optimizer; empty for an ordinary run.
             "AGENT_INSTRUCTION": self._instruction,
             # Optimizer knobs; the defaults reproduce an ordinary catalog+Predict run.

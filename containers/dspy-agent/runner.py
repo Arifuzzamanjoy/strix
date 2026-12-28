@@ -137,10 +137,15 @@ DEFAULT_MAX_TOKENS = 4000
 REASONING_MAX_TOKENS = 16000
 
 # ReAct mode lets the model drive its own HTTP tool loop instead of one single-shot Predict.
-# Each tool call is a real request through the gateway (same rules as the catalog), so it is
-# capped both by the shared request budget and by how many reasoning turns ReAct may take.
-REACT_MAX_REQUESTS = 12
-REACT_MAX_ITERS = 8
+# Each tool call is a real request through the gateway (same rules as the catalog), so the loop
+# is bounded by the shared request budget alone: the scope's max_requests, less whatever recon
+# and the catalog already spent. Two ceilings of its own used to sit here, 12 requests and 8
+# reasoning turns, which no scope setting could lift. They made this agent look like a poor
+# explorer when it was really a budgeted one, because a framework handed 300 requests by the
+# same scope was being compared against this one at 12. The floor below keeps a small budget
+# workable, and the spare turn lets the model write up its findings after its last request.
+REACT_MIN_ITERS = 4
+REACT_ANSWER_ITERS = 1
 # The memory loop (``reason=memory``) runs the ReAct step in this many short rounds against one
 # shared request budget, re-reading its facts between them so an early discovery seeds a later
 # attack. Three keeps it chaining without multiplying the planning cost; each round's reasoning
@@ -768,6 +773,17 @@ def http_tools(
     return http_get, http_post, browse, interact
 
 
+def react_iters(budget: int) -> int:
+    """How many reasoning turns a ReAct loop gets for a given request budget.
+
+    The loop spends roughly one request per turn, so the turn count has to track the budget or
+    it becomes the real cap. One spare turn is added so the model can report what it found after
+    spending its last request, and a small floor keeps a tiny budget from collapsing to nothing.
+    The shared tools stop at the budget regardless, so a generous turn count cannot overspend it.
+    """
+    return max(REACT_MIN_ITERS, budget + REACT_ANSWER_ITERS)
+
+
 def react(
     model: str,
     api_base: str,
@@ -816,7 +832,7 @@ def react(
     tools = [get_tool, post_tool]
     if browser_available():
         tools += [browse_tool, interact_tool]
-    agent = dspy.ReAct(Investigate, tools=tools, max_iters=REACT_MAX_ITERS)
+    agent = dspy.ReAct(Investigate, tools=tools, max_iters=react_iters(budget))
     result = agent(
         instruction=instruction,
         rules=rules,
@@ -1035,7 +1051,7 @@ def model_stage(
                     mode,
                     observations,
                     instruction,
-                    min(remaining, REACT_MAX_REQUESTS),
+                    remaining,
                 )
             )
             findings += extra_findings
