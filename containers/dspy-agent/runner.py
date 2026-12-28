@@ -23,6 +23,7 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -890,6 +891,121 @@ def dedupe_findings(findings: list[dict[str, object]]) -> list[dict[str, object]
     return out
 
 
+# The attack-surface state the memory loop keeps in place of a flat fact list. The SOTA pentest
+# agents hold their working knowledge in a structured store kept outside the model context and
+# feed the planner a compact view of it, rather than replaying a growing transcript: PentestGPT v2
+# keeps a retrieval memory subsystem of structured state (arXiv:2602.17622), and the
+# environment-grounded workflow of arXiv:2603.24221 keeps a graph of the observable system state
+# (endpoints, channels, vulnerabilities, attempts tried). The pure-text task tree that does not do
+# this is reported to overflow the context and forget early findings (the PentestGPT survey,
+# arXiv:2607.02605). This is that idea sized for one cheap-model agent: one record per endpoint
+# (not per request), the current auth state, the inputs worth attacking, the categories already
+# tried and the flaws claimed, each bounded and deduplicated so the view stays small as the run
+# grows. See DSPY_MEMORY.md.
+STATE_ENDPOINTS_CAP = 30
+STATE_INPUTS_CAP = 20
+STATE_CLAIMED_CAP = 20
+
+
+@dataclass
+class AttackState:
+    """A structured map of what the run has learned about the target's attack surface."""
+
+    endpoints: dict[str, str] = field(default_factory=dict)
+    auth: str = "anonymous"
+    inputs: list[str] = field(default_factory=list)
+    categories: list[str] = field(default_factory=list)
+    claimed: list[str] = field(default_factory=list)
+
+
+def _attack_category(method: str, path: str, payload: str = "") -> str | None:
+    """A rough label for the technique an attempted request was probing, for the tried list.
+
+    Heuristic on purpose: it reads injection markers in the path and in the submitted body (a SQL
+    injection in a login form lives in the body, not the URL) so the planner can see which classes
+    of attack have been exercised and steer toward one that has not, without the agent tracking
+    that itself. One label per request, most specific technique first.
+    """
+    text = f"{path} {payload}".lower()
+    if any(m in text for m in ("union", "select", "'", "%27", " or ", "sleep(", "--")):
+        return "sqli"
+    if "../" in text or "..%2f" in text or "%2e%2e" in text or "/ftp/" in text:
+        return "path-traversal"
+    if "<script" in text or "onerror=" in text or "javascript:" in text or "%3cscript" in text:
+        return "xss"
+    if "login" in text or "token" in text or "jwt" in text or "rest/user" in text:
+        return "auth"
+    if method.upper() in ("POST", "PUT", "PATCH", "DELETE"):
+        return "state-change"
+    return None
+
+
+def build_attack_state(
+    results: list[dict[str, object]], findings: list[dict[str, object]]
+) -> AttackState:
+    """Fold the run's ground-truth requests and claimed findings into one structured state.
+
+    Pure, and rebuilt from the full cumulative sink each round exactly as :func:`distill_facts`
+    was, so it is simple to test and never drifts from what actually landed. A client rejection
+    (4xx) is evidence of nothing and is skipped; everything else is recorded once per endpoint,
+    the newest status winning, and every list is bounded so the view stays small.
+    """
+    state = AttackState()
+    inputs_seen: set[str] = set()
+    categories: list[str] = []
+    for item in results:
+        status = item.get("status")
+        if not isinstance(status, int) or 400 <= status < 500:
+            continue
+        method = str(item.get("method", "?"))
+        path = str(item.get("path", "?"))
+        summary = str(status)
+        location = item.get("location")
+        if location:
+            summary += f" -> {location}"
+        state.endpoints[f"{method} {path}"] = summary
+        payload = ""
+        form = item.get("form")
+        if isinstance(form, dict):
+            username = form.get("username")
+            if username and status < 400:
+                state.auth = f"logged in as {username}"
+            for name in form:
+                if name not in inputs_seen:
+                    inputs_seen.add(name)
+                    state.inputs.append(str(name))
+            payload = " ".join(str(value) for value in form.values())
+        category = _attack_category(method, path, payload)
+        if category and category not in categories:
+            categories.append(category)
+    state.categories = categories
+    state.endpoints = dict(list(state.endpoints.items())[:STATE_ENDPOINTS_CAP])
+    state.inputs = state.inputs[:STATE_INPUTS_CAP]
+    claimed_seen: set[str] = set()
+    for finding in findings:
+        title = str(finding.get("title", "")).strip()
+        if title and title not in claimed_seen:
+            claimed_seen.add(title)
+            state.claimed.append(title)
+    state.claimed = state.claimed[:STATE_CLAIMED_CAP]
+    return state
+
+
+def render_attack_state(state: AttackState) -> str:
+    """A compact text view of the attack state for the planner and agent prompts."""
+    lines = [f"auth: {state.auth}"]
+    if state.endpoints:
+        lines.append("endpoints reached:")
+        lines += [f"  {key} -> {val}" for key, val in state.endpoints.items()]
+    if state.inputs:
+        lines.append("inputs seen: " + ", ".join(state.inputs))
+    if state.categories:
+        lines.append("categories tried: " + ", ".join(state.categories))
+    if state.claimed:
+        lines.append("claimed so far: " + "; ".join(state.claimed))
+    return "\n".join(lines)
+
+
 def react_memory(
     model: str,
     api_base: str,
@@ -902,15 +1018,17 @@ def react_memory(
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     """Memory + chaining + planning on top of the ReAct loop (``reason=memory``).
 
-    What differs from :func:`react`: the agent keeps a persistent per-run store of facts, and the
-    loop runs in ``MEMORY_ROUNDS`` short rounds against one shared request budget. Between rounds a
-    planning step re-reads the facts and writes the next round's focus, so a discovery in one round
-    (a login, a leaked id, a reflected parameter) seeds a concrete follow-up attack in the next. The
-    tools, the session (its cookie jar and carried token persist across rounds) and the request
-    budget are exactly :func:`react`'s, and the planning passes spend tokens, not target requests,
-    so a before/after against :func:`react` isolates the memory/chaining/planning architecture and
-    nothing else. The design follows the evidence in ``DSPY_MEMORY.md``: persistent structured
-    memory plus a light planning pass, not a multi-agent blackboard.
+    What differs from :func:`react`: the agent keeps a structured :class:`AttackState` of the
+    target's attack surface, and the loop runs in ``MEMORY_ROUNDS`` short rounds against one shared
+    request budget. Between rounds a planning step re-reads a compact view of the state and writes
+    the next round's focus, so a discovery in one round (a login, a leaked id, a reflected
+    parameter, a category not yet tried) seeds a concrete follow-up in the next. The tools, the
+    session (its cookie jar and carried token persist across rounds) and the request budget are
+    exactly :func:`react`'s, and the planning passes spend tokens, not target requests, so a
+    before/after against :func:`react` isolates the memory/chaining/planning architecture and
+    nothing else. The state is the structured store the SOTA agents keep outside the model context
+    rather than the flat growing transcript; see the note above :class:`AttackState` and
+    ``DSPY_MEMORY.md``.
     """
     import dspy  # noqa: PLC0415  (present only in the agent image)
 
@@ -921,15 +1039,16 @@ def react_memory(
     get_tool, post_tool, browse_tool, interact_tool = http_tools(base, mode, budget, sink, left)
 
     class Plan(dspy.Signature):
-        """Choose the next concrete moves, given the recon and the facts already established this
-        run. Chain off the facts: if one is a login or a carried token, read a protected resource
-        with it; if one is another user's id, reach that user's object; if one is a reflected or
-        error-leaking parameter, inject it. Name concrete paths and methods, and prefer an attack
-        that builds on a fact over starting over. Keep it to a few lines."""
+        """Choose the next concrete moves, given the recon and the attack-surface state mapped so
+        far this run. Build on the state: if it shows you are logged in or holding a token, read a
+        protected resource; if it shows another user's id, reach that user's object; if it shows an
+        input or an error-leaking parameter, inject it; prefer a category not yet in the tried list
+        over repeating one. Name concrete paths and methods, and prefer a move that builds on the
+        state over starting over. Keep it to a few lines."""
 
         rules: str = dspy.InputField()
         observations: str = dspy.InputField(desc="read-only recon already done")
-        facts: str = dspy.InputField(desc="what has been established so far this run")
+        state: str = dspy.InputField(desc="the attack-surface state mapped so far this run")
         instruction: str = dspy.InputField(desc="the overall strategy to serve")
         plan: str = dspy.OutputField(desc="the next concrete steps to try")
 
@@ -939,7 +1058,7 @@ def react_memory(
         redirect Location (redirects are not followed, so a bounce to a login page shows as a 3xx,
         not a 200), and the response body. The session persists across calls and across rounds, so
         a login or an account you registered in an earlier round is still in force — build on the
-        facts you are given rather than repeating them. To reach an authenticated surface, log in
+        state you are given rather than repeating it. To reach an authenticated surface, log in
         (``http_post`` with credentials or a SQL-injection in the username; the token it returns is
         carried automatically); if there is no account, register one through the sign-up form
         (``http_post`` with ``form=True``), reading the form's fields and rules first. Prefer
@@ -949,7 +1068,7 @@ def react_memory(
 
         plan: str = dspy.InputField(desc="the focus for this round")
         rules: str = dspy.InputField()
-        facts: str = dspy.InputField(desc="facts established in earlier rounds; build on them")
+        state: str = dspy.InputField(desc="the attack-surface state mapped so far; build on it")
         findings: str = dspy.OutputField(desc="a JSON list of {title, severity, evidence}")
 
     tools = [get_tool, post_tool]
@@ -959,25 +1078,26 @@ def react_memory(
     agent = dspy.ReAct(Investigate, tools=tools, max_iters=max(2, budget // MEMORY_ROUNDS))
 
     obs_text = json.dumps(observations)[:6000]
-    facts: list[str] = []
+    state = AttackState()
     claimed: list[dict[str, object]] = []
     for _round in range(MEMORY_ROUNDS):
         if left[0] <= 0:
             break  # the shared request budget is spent; another round would only no-op
+        view = render_attack_state(state)
         try:
             plan = str(
                 planner(
                     rules=rules,
                     observations=obs_text,
-                    facts=json.dumps(facts),
+                    state=view,
                     instruction=instruction,
                 ).plan
             )
         except Exception:  # a failed planning call falls back to the base strategy for this round
             plan = instruction
-        result = agent(plan=plan, rules=rules, facts=json.dumps(facts))
+        result = agent(plan=plan, rules=rules, state=view)
         claimed += parse_findings(str(result.findings))
-        facts = distill_facts(sink, claimed)  # carry what landed + what was claimed into the next
+        state = build_attack_state(sink, claimed)  # rebuild from what landed + what was claimed
     findings = dedupe_findings(claimed) + attack_findings(sink)
     return findings, sink
 

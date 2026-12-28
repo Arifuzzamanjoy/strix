@@ -116,6 +116,10 @@ def _load_runner() -> Any:
     spec = importlib.util.spec_from_file_location("dspy_runner", path)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
+    # Register before exec: a dataclass under ``from __future__ import annotations`` resolves its
+    # field annotations via ``sys.modules[cls.__module__]`` at decoration time, so the module must
+    # be findable by name. At container runtime runner.py is ``__main__`` and already is.
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -525,10 +529,10 @@ def test_runner_dedupe_findings_drops_repeats() -> None:
     assert len(runner.dedupe_findings(findings)) == 3
 
 
-def _fake_dspy_for_memory(planner_facts: list[Any], agent_facts: list[Any]) -> SimpleNamespace:
-    """A minimal fake ``dspy`` for driving ``react_memory``: it records the facts each planner and
-    agent call sees, and its fake ReAct agent spends one request through the real tools so the
-    shared budget is observable across rounds."""
+def _fake_dspy_for_memory(planner_states: list[str], agent_states: list[str]) -> SimpleNamespace:
+    """A minimal fake ``dspy`` for driving ``react_memory``: it records the rendered attack-state
+    each planner and agent call sees, and its fake ReAct agent spends one request through the real
+    tools so the shared budget is observable across rounds."""
 
     class _Sig:  # the signatures subclass this; their fields are set to the field sentinels
         pass
@@ -541,7 +545,7 @@ def _fake_dspy_for_memory(planner_facts: list[Any], agent_facts: list[Any]) -> S
             pass
 
         def __call__(self, **kwargs: Any) -> SimpleNamespace:
-            planner_facts.append(json.loads(kwargs["facts"]))
+            planner_states.append(kwargs["state"])
             return SimpleNamespace(plan="pursue the next lead")
 
     class _ReAct:
@@ -550,7 +554,7 @@ def _fake_dspy_for_memory(planner_facts: list[Any], agent_facts: list[Any]) -> S
             self.max_iters = max_iters  # stored only so the real keyword call matches
 
         def __call__(self, **kwargs: Any) -> SimpleNamespace:
-            agent_facts.append(json.loads(kwargs["facts"]))
+            agent_states.append(kwargs["state"])
             if self.tools:
                 self.tools[0]("/probe")  # spend one request so the shared budget moves
             return SimpleNamespace(findings='[{"title": "SQLi", "severity": "high", "ev": "x"}]')
@@ -560,28 +564,28 @@ def _fake_dspy_for_memory(planner_facts: list[Any], agent_facts: list[Any]) -> S
     )
 
 
-def test_runner_react_memory_chains_facts_across_rounds(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_runner_react_memory_chains_state_across_rounds(monkeypatch: pytest.MonkeyPatch) -> None:
     runner = _load_runner()
     monkeypatch.setattr(runner, "configure_lm", lambda *_a, **_k: None)
     monkeypatch.setattr(runner, "browser_available", lambda: False)
     resp = SimpleNamespace(status_code=200, text="ok", headers={})
     monkeypatch.setattr(runner.requests, "Session", lambda: _FakeSession(get_resp=resp))
-    planner_facts: list[Any] = []
-    agent_facts: list[Any] = []
-    monkeypatch.setitem(sys.modules, "dspy", _fake_dspy_for_memory(planner_facts, agent_facts))
+    planner_states: list[str] = []
+    agent_states: list[str] = []
+    monkeypatch.setitem(sys.modules, "dspy", _fake_dspy_for_memory(planner_states, agent_states))
 
     findings, sink = runner.react_memory(
         "m", "http://gw/llm", "rules", "http://t", "active", [{"path": "/"}], "base plan", budget=12
     )
 
     # One planning pass and one ReAct round per MEMORY_ROUNDS, against the one shared budget.
-    assert len(planner_facts) == runner.MEMORY_ROUNDS
-    assert len(agent_facts) == runner.MEMORY_ROUNDS
+    assert len(planner_states) == runner.MEMORY_ROUNDS
+    assert len(agent_states) == runner.MEMORY_ROUNDS
     assert len([r for r in sink if r.get("path") == "/probe"]) == runner.MEMORY_ROUNDS
-    # Chaining: round one starts with an empty store; a later round carries what landed earlier.
-    assert planner_facts[0] == []
-    assert any("GET /probe -> 200" in fact for facts in planner_facts[1:] for fact in facts)
-    assert any("GET /probe -> 200" in fact for facts in agent_facts[1:] for fact in facts)
+    # Chaining: round one starts with an empty state; a later round carries what landed earlier.
+    assert planner_states[0] == "auth: anonymous"
+    assert any("GET /probe -> 200" in state for state in planner_states[1:])
+    assert any("GET /probe -> 200" in state for state in agent_states[1:])
     assert findings  # the claimed SQLi (deduped across rounds) plus the landed-attack findings
 
 
@@ -593,15 +597,63 @@ def test_runner_react_memory_stops_when_the_shared_budget_is_spent(
     monkeypatch.setattr(runner, "browser_available", lambda: False)
     resp = SimpleNamespace(status_code=200, text="ok", headers={})
     monkeypatch.setattr(runner.requests, "Session", lambda: _FakeSession(get_resp=resp))
-    planner_facts: list[Any] = []
-    agent_facts: list[Any] = []
-    monkeypatch.setitem(sys.modules, "dspy", _fake_dspy_for_memory(planner_facts, agent_facts))
+    planner_states: list[str] = []
+    agent_states: list[str] = []
+    monkeypatch.setitem(sys.modules, "dspy", _fake_dspy_for_memory(planner_states, agent_states))
 
     # A budget of one request is spent in the first round, so no later round runs.
     runner.react_memory(
         "m", "http://gw/llm", "rules", "http://t", "active", [{"path": "/"}], "base plan", budget=1
     )
-    assert len(agent_facts) == 1
+    assert len(agent_states) == 1
+
+
+def test_runner_build_attack_state_maps_the_surface() -> None:
+    runner = _load_runner()
+    results = [
+        {
+            "method": "POST",
+            "path": "/rest/user/login",
+            "status": 302,
+            "location": "/welcome",
+            "form": {"username": "admin' OR 1=1--", "password": "x"},
+        },
+        {"method": "GET", "path": "/api/Users/1", "status": 200},
+        {"method": "GET", "path": "/missing", "status": 404},  # a 4xx is not recorded
+        {"method": "GET", "path": "/api/Users/1", "status": 200},  # duplicate collapses
+    ]
+    findings = [{"title": "IDOR"}, {"title": "IDOR"}, {"title": ""}]
+    state = runner.build_attack_state(results, findings)
+    assert state.auth == "logged in as admin' OR 1=1--"  # a successful login sets auth
+    assert state.endpoints["GET /api/Users/1"] == "200"  # recorded once, by endpoint
+    assert state.endpoints["POST /rest/user/login"] == "302 -> /welcome"  # redirect kept
+    assert not any("/missing" in key for key in state.endpoints)  # a 404 is skipped
+    assert "username" in state.inputs and "password" in state.inputs  # form fields collected
+    assert "sqli" in state.categories  # the SQLi payload in the login body is read, not just path
+    assert state.claimed == ["IDOR"]  # deduped, empties dropped
+
+
+def test_runner_build_attack_state_bounds_every_list() -> None:
+    runner = _load_runner()
+    results = [
+        {"method": "GET", "path": f"/p{i}", "status": 200}
+        for i in range(runner.STATE_ENDPOINTS_CAP + 10)
+    ]
+    findings = [{"title": f"f{i}"} for i in range(runner.STATE_CLAIMED_CAP + 10)]
+    state = runner.build_attack_state(results, findings)
+    assert len(state.endpoints) == runner.STATE_ENDPOINTS_CAP
+    assert len(state.claimed) == runner.STATE_CLAIMED_CAP
+
+
+def test_runner_render_attack_state_is_compact_and_empty_is_anonymous() -> None:
+    runner = _load_runner()
+    assert runner.render_attack_state(runner.AttackState()) == "auth: anonymous"
+    state = runner.build_attack_state(
+        [{"method": "GET", "path": "/api/Users/1", "status": 200}], [{"title": "IDOR"}]
+    )
+    rendered = runner.render_attack_state(state)
+    assert "GET /api/Users/1 -> 200" in rendered
+    assert "claimed so far: IDOR" in rendered
 
 
 def test_runner_catalog_off_scores_the_model_alone(
