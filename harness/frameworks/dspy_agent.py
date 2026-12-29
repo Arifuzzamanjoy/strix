@@ -73,6 +73,10 @@ class DspyAgent(Framework):
         self._reflect = os.environ.get("DSPY_REFLECT") == "1"
         # Attack demos mined from earlier runs' own logs (harness/traces.py), as JSON.
         self._demos = os.environ.get("DSPY_DEMOS", "")
+        # The out-of-band collaborator base, set only for a live-fire run that stood one up (see
+        # harness/callback.py). When empty the agent builds no callback tool, so an ordinary run
+        # and the 40-request parity are unchanged; this only adds a capability. See DSPY_OOB.md.
+        self._callback = os.environ.get("DSPY_CALLBACK_BASE", "")
         self._container: Any = None
         self._run_dir: Path | None = None
         # What confinement the container actually ran under, recorded so a result says so
@@ -111,6 +115,10 @@ class DspyAgent(Framework):
         }
         if self._mock:
             env["AGENT_MOCK"] = "1"
+        # Forwarded only when a collaborator is running, so the agent builds the callback tool and
+        # confirms blind bugs out-of-band; absent, the capability is simply off.
+        if self._callback:
+            env["CALLBACK_BASE"] = self._callback
         # Confinement comes from harness.hardening, not from this adapter: every capability
         # dropped, no-new-privileges, a read-only root, and non-root inside. ``/out`` is an
         # anonymous volume because the findings are copied out after the agent exits and a

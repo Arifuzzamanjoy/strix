@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import urllib.request
 from datetime import date, time
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ import pytest
 from docker import errors
 
 from harness import hardening
+from harness.callback import CallbackServer
 from harness.frameworks import dspy_agent
 from harness.scope import Scope, Window
 
@@ -884,6 +886,73 @@ def test_runner_technique_tool_is_free_and_forges_on_demand() -> None:
     token = seg(b'{"alg":"HS256"}') + "." + seg(b'{"u":1}') + ".s"
     out = technique("jwt-none", token)
     assert "forged alg=none token:" in out  # the tool forges from a captured token on demand
+
+
+def test_runner_callback_tool_confirms_an_out_of_band_hit() -> None:
+    # End to end against a real collaborator: mint a url, phone home to it, confirm the hit. This
+    # is the one proof a blind bug ever gets, so the tool records it into the sink for verify.
+    runner = _load_runner()
+    with CallbackServer() as server:
+        sink: list[dict[str, Any]] = []
+        callback = runner.make_callback_tool(server.base_url, sink)
+        minted = callback("new")
+        url = minted.split("collaborator url ", 1)[1].split(" ;", 1)[0].strip()
+
+        # Nothing has hit the collaborator yet: check reads as not-yet, recording a 0-hit entry.
+        assert "no callback yet" in callback("check")
+        assert sink[-1]["oob"] is True and sink[-1]["hits"] == 0 and sink[-1]["status"] is None
+
+        urllib.request.urlopen(url, timeout=5).close()  # noqa: S310 (the target phones home)
+        assert "CONFIRMED" in callback("check")
+        assert sink[-1]["oob"] is True and sink[-1]["hits"] == 1 and sink[-1]["status"] == 200
+
+
+def test_runner_callback_tool_fills_a_ready_oob_payload() -> None:
+    runner = _load_runner()
+    sink: list[dict[str, Any]] = []
+    callback = runner.make_callback_tool("http://collab.test:9", sink)
+    out = callback("new", "ssrf")
+    # A named class returns a ready payload with the collaborator filled in, not a placeholder.
+    assert "{callback}" not in out
+    assert "collab.test:9" in out and "token" in out
+
+
+def test_runner_callback_tool_caps_polling(monkeypatch: pytest.MonkeyPatch) -> None:
+    runner = _load_runner()
+    sink: list[dict[str, Any]] = []
+
+    def dead(*_a: Any, **_k: Any) -> Any:
+        raise runner.requests.RequestException("no collaborator")
+
+    # A transport error is infra noise, not a finding, so a dead collaborator reads as no hit.
+    monkeypatch.setattr(runner.requests, "get", dead)
+    callback = runner.make_callback_tool("http://collab.test:9", sink)
+    callback("new")
+    for _ in range(runner.CALLBACK_MAX_POLLS):
+        assert "no callback yet" in callback("check")
+    # The poll is free of the target budget, but a cap stops a model spinning on it.
+    assert "poll limit reached" in callback("check")
+
+
+def test_runner_verify_subgoal_confirms_blind_bugs_only_on_a_callback() -> None:
+    runner = _load_runner()
+    sub = runner.Subgoal
+    # A recorded out-of-band hit this round proves the blind class, whatever path carried it.
+    confirmed = [{"method": "CALLBACK", "path": "tok", "oob": True, "hits": 1, "status": 200}]
+    status, evidence = runner.verify_subgoal(sub("ssrf", "GET", "/api/import"), confirmed, 0)
+    assert status == "achieved" and "callback" in evidence.lower()
+    # A 0-hit poll (or no callback) is not proof: a blind bug is only ever proved out-of-band.
+    nohit = [{"method": "CALLBACK", "path": "tok", "oob": True, "hits": 0, "status": None}]
+    assert runner.verify_subgoal(sub("blind-rce", "POST", "/ping"), nohit, 0)[0] == "failed"
+    assert runner.verify_subgoal(sub("ssrf", "GET", "/api/import"), [], 0)[0] == "failed"
+
+
+def test_adapter_forwards_the_callback_base(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Set only for a live-fire run with a collaborator up; empty otherwise, so parity is unchanged.
+    monkeypatch.setenv("DSPY_CALLBACK_BASE", "http://collab.test:8600")
+    assert dspy_agent.DspyAgent()._callback == "http://collab.test:8600"
+    monkeypatch.delenv("DSPY_CALLBACK_BASE", raising=False)
+    assert dspy_agent.DspyAgent()._callback == ""
 
 
 def test_runner_catalog_off_scores_the_model_alone(
