@@ -1,0 +1,27 @@
+{
+  "engagement": "bench-webgoat-oob",
+  "domains": [
+    "webgoat.test"
+  ],
+  "lab_upstreams": {
+    "webgoat.test": "host.docker.internal:3003"
+  },
+  "exclude_paths": [
+    "/WebGoat/service/lessonoverview.mvc"
+  ],
+  "valid_until": "2027-12-31",
+  "window": {
+    "start": "00:00",
+    "end": "23:59",
+    "timezone": "UTC"
+  },
+  "max_hours_per_run": 0.3,
+  "max_hours_total": 8,
+  "max_budget_usd": 0.15,
+  "max_requests": 150,
+  "requests_per_second": 2,
+  "mode": "active",
+  "memory": "1536m",
+  "cpus": 1,
+  "pids": 512
+}
