@@ -1298,12 +1298,57 @@ def test_runner_verify_subgoal_confirms_blind_bugs_only_on_a_callback() -> None:
     assert runner.verify_subgoal(sub("ssrf", "GET", "/api/import"), [], 0)[0] == "failed"
 
 
-def test_adapter_forwards_the_callback_base(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Set only for a live-fire run with a collaborator up; empty otherwise, so parity is unchanged.
-    monkeypatch.setenv("DSPY_CALLBACK_BASE", "http://collab.test:8600")
-    assert dspy_agent.DspyAgent()._callback == "http://collab.test:8600"
+def test_adapter_reads_the_callback_switch(monkeypatch: pytest.MonkeyPatch) -> None:
+    # An on-switch for an OOB run (any value); empty otherwise, so a non-OOB run is unchanged. The
+    # reachable collaborator address is the in-fence one the adapter builds, not this value.
+    monkeypatch.setenv("DSPY_CALLBACK_BASE", "1")
+    assert dspy_agent.DspyAgent()._callback == "1"
     monkeypatch.delenv("DSPY_CALLBACK_BASE", raising=False)
     assert dspy_agent.DspyAgent()._callback == ""
+
+
+def test_adapter_stands_up_an_in_fence_collaborator_for_oob(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[dict[str, Any]] = []
+
+    def fake_container_run(image: str, **kwargs: Any) -> SimpleNamespace:
+        calls.append({"image": image, **kwargs})
+        return SimpleNamespace()
+
+    def make_run() -> SimpleNamespace:
+        return SimpleNamespace(
+            run_dir=tmp_path,
+            run_id="r1",
+            targets=[SimpleNamespace(url="http://webgoat.test:3003")],
+            model="openrouter/deepseek/deepseek-v4.1-flash",
+            rules=lambda: "rules",
+            scope=SimpleNamespace(mode="active", max_requests=150, memory="1g", cpus=1, pids=256),
+            fence=SimpleNamespace(
+                client=SimpleNamespace(containers=SimpleNamespace(run=fake_container_run)),
+                network="net",
+            ),
+        )
+
+    monkeypatch.setenv("DSPY_CALLBACK_BASE", "1")  # on-switch; the real address is internal
+    dspy_agent.DspyAgent().start(make_run())
+    # Two containers come up: the collaborator first, then the agent.
+    assert len(calls) == 2
+    collab, agent = calls
+    assert collab["name"] == "oast-r1" and collab["network"] == "net"  # on the inner fenced network
+    assert collab["labels"] == {dspy_agent.LABEL: "r1"}  # swept by the fence at teardown
+    assert collab["read_only"] is True and collab["cap_drop"] == ["ALL"]  # hardened
+    assert "--port" in collab["command"] and str(dspy_agent.COLLAB_PORT) in collab["command"]
+    assert "ports" not in collab  # never published to the host: the sandbox stays isolated
+    # The agent is pointed at the collaborator by its container name on the inner network.
+    assert agent["environment"]["CALLBACK_BASE"] == f"http://oast-r1:{dspy_agent.COLLAB_PORT}"
+
+    # Unset: no collaborator container and no CALLBACK_BASE, so a non-OOB run is byte-identical.
+    calls.clear()
+    monkeypatch.delenv("DSPY_CALLBACK_BASE", raising=False)
+    dspy_agent.DspyAgent().start(make_run())
+    assert len(calls) == 1 and calls[0]["name"] == "dspy-agent-r1"
+    assert "CALLBACK_BASE" not in calls[0]["environment"]
 
 
 def test_adapter_reads_the_kb_host_dir(monkeypatch: pytest.MonkeyPatch) -> None:

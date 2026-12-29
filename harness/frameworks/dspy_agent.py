@@ -10,6 +10,7 @@ not a pentest tool, so the "agent" is the tiny program we author on it. Build th
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import json
@@ -45,6 +46,14 @@ BROWSER_SCRATCH_SIZE = "256m"
 # store needs a bind-mounted host dir to persist; the agent reads and writes KB_FILE under it.
 KB_MOUNT = "/kb"
 KB_FILE = "kb.json"
+# For an out-of-band (OOB) run, the adapter stands up an OAST collaborator as its own container on
+# the agent's inner fenced network and points the agent at it by container-name DNS (the same name
+# resolution the agent already uses to reach the gateway). The collaborator is bound inside that
+# network only and never published to the host, so the sandbox stays isolated: this adds one
+# container on the fence, it does not reopen the sandbox to the host. Blind bugs confirm over the
+# agent-to-collaborator path. See DSPY_OOB.md.
+COLLAB_PREFIX = "oast-"
+COLLAB_PORT = 8600
 # Total target requests the agent may make (recon + exploit catalog + model-proposed extras)
 # comes from the scope, like every other framework's, and the runner allocates it across the
 # three stages. A fixed 40 used to be imposed here on top of the scope, which silently turned a
@@ -95,6 +104,7 @@ class DspyAgent(Framework):
         self._fuzz = os.environ.get("DSPY_FUZZ", "")
         self._recon = os.environ.get("DSPY_RECON", "")
         self._container: Any = None
+        self._collab: Any = None
         self._run_dir: Path | None = None
         # What confinement the container actually ran under, recorded so a result says so
         # rather than leaving it to be inferred from the adapter source.
@@ -132,10 +142,13 @@ class DspyAgent(Framework):
         }
         if self._mock:
             env["AGENT_MOCK"] = "1"
-        # Forwarded only when a collaborator is running, so the agent builds the callback tool and
-        # confirms blind bugs out-of-band; absent, the capability is simply off.
+        # An OOB run turns on the callback tool and points the agent at the collaborator the adapter
+        # stands up below. DSPY_CALLBACK_BASE is now only an on-switch (any value): the reachable
+        # address is the collaborator container's name on the inner network, resolved by the same
+        # embedded DNS the agent uses for the gateway. Unset, the capability is simply off and the
+        # container env is unchanged.
         if self._callback:
-            env["CALLBACK_BASE"] = self._callback
+            env["CALLBACK_BASE"] = f"http://{COLLAB_PREFIX}{run.run_id}:{COLLAB_PORT}"
         # Forwarded only when a cross-run store is configured; absent, the memory loop resets each
         # run as before and the prompt is unchanged. The agent reads and writes the store at this
         # container path, which the bind-mount below backs with the persistent host dir.
@@ -169,6 +182,9 @@ class DspyAgent(Framework):
             kb_dir.chmod(0o777)  # the non-root agent uid, not the host owner, must write this dir
             guard.setdefault("volumes", []).append(f"{kb_dir}:{KB_MOUNT}:rw")
         self._hardening = hardening.describe(guard)
+        # Stand the collaborator up before the agent, so the agent can poll it from its first step.
+        if self._callback:
+            self._collab = self._start_collaborator(run)
         self._container = run.fence.client.containers.run(
             self._image,
             name=f"{CONTAINER_PREFIX}{run.run_id}",
@@ -177,6 +193,32 @@ class DspyAgent(Framework):
             environment=env,
             detach=True,
             **guard,
+        )
+
+    def _start_collaborator(self, run: RunContext) -> Any:
+        """Run the OAST collaborator on the agent's inner fenced network.
+
+        The server is pure-stdlib ``harness/callback.py``, run in a container from the agent image
+        (which has python3) and bound inside the inner network only, never published to the host, so
+        the sandbox stays isolated. It is labelled with the run id, so the fence tears it down with
+        everything else, and hardened like the gateway (read-only root, all caps dropped,
+        no-new-privileges, a small tmpfs, capped memory and pids).
+        """
+        src = (Path(__file__).resolve().parent.parent / "callback.py").read_text(encoding="utf-8")
+        return run.fence.client.containers.run(
+            self._image,
+            name=f"{COLLAB_PREFIX}{run.run_id}",
+            labels={LABEL: run.run_id},
+            network=run.fence.network,
+            entrypoint=["python3", "-u", "-c"],
+            command=[src, "--host", "0.0.0.0", "--port", str(COLLAB_PORT)],
+            detach=True,
+            read_only=True,
+            tmpfs={"/tmp": "size=16m"},  # noqa: S108 (a fixed in-container scratch path, not host)
+            cap_drop=["ALL"],
+            security_opt=["no-new-privileges"],
+            mem_limit="256m",
+            pids_limit=256,
         )
 
     def poll(self) -> int | None:
@@ -189,10 +231,17 @@ class DspyAgent(Framework):
 
     def stop(self) -> None:
         super().stop()
-        # The fence removes this container next, so copy its log and findings out first.
+        # The fence removes these containers next, so copy their logs and the findings out first.
         if self._container is not None and self._run_dir is not None:
             self._save_log(self._run_dir / "framework.log")
             _copy_out(self._container, self._run_dir / SAVED)
+        # The collaborator's log is the OOB canary: it records every interaction it was hit with, so
+        # a run that confirmed nothing can be told apart from one the collaborator never saw.
+        if self._collab is not None and self._run_dir is not None:
+            with contextlib.suppress(errors.APIError, OSError):
+                (self._run_dir / "collaborator.log").write_bytes(
+                    self._collab.logs(stdout=True, stderr=True)
+                )
 
     def _save_log(self, path: Path) -> None:
         try:
