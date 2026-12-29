@@ -40,6 +40,11 @@ SAVED = "dspy-findings.json"
 AGENT_USER = "agent"
 BROWSER_SCRATCH = "/home/agent"
 BROWSER_SCRATCH_SIZE = "256m"
+# Where the cross-run store is mounted inside the container when DSPY_KB_PATH names a host dir to
+# keep between runs. A run's own /out is an anonymous volume discarded with the container, so the
+# store needs a bind-mounted host dir to persist; the agent reads and writes KB_FILE under it.
+KB_MOUNT = "/kb"
+KB_FILE = "kb.json"
 # Total target requests the agent may make (recon + exploit catalog + model-proposed extras)
 # comes from the scope, like every other framework's, and the runner allocates it across the
 # three stages. A fixed 40 used to be imposed here on top of the scope, which silently turned a
@@ -77,9 +82,10 @@ class DspyAgent(Framework):
         # harness/callback.py). When empty the agent builds no callback tool, so an ordinary run
         # and the 40-request parity are unchanged; this only adds a capability. See DSPY_OOB.md.
         self._callback = os.environ.get("DSPY_CALLBACK_BASE", "")
-        # Path to the cross-run technique store inside the container, set only when a run wants
-        # memory carried between runs (see DSPY_KB.md). Empty means the agent keeps no cross-run
-        # store, so an ordinary run and the recorded grids are unchanged; this only adds a prior.
+        # Host directory for the cross-run technique store, set only when a run wants memory carried
+        # between runs (see DSPY_KB.md). It is bind-mounted into the container so the store survives
+        # the run. Empty means the agent keeps no cross-run store, so an ordinary run and the
+        # recorded grids are unchanged; this only adds a prior.
         self._kb = os.environ.get("DSPY_KB_PATH", "")
         self._container: Any = None
         self._run_dir: Path | None = None
@@ -124,9 +130,10 @@ class DspyAgent(Framework):
         if self._callback:
             env["CALLBACK_BASE"] = self._callback
         # Forwarded only when a cross-run store is configured; absent, the memory loop resets each
-        # run as before and the prompt is unchanged.
+        # run as before and the prompt is unchanged. The agent reads and writes the store at this
+        # container path, which the bind-mount below backs with the persistent host dir.
         if self._kb:
-            env["DSPY_KB"] = self._kb
+            env["DSPY_KB"] = f"{KB_MOUNT}/{KB_FILE}"
         # Confinement comes from harness.hardening, not from this adapter: every capability
         # dropped, no-new-privileges, a read-only root, and non-root inside. ``/out`` is an
         # anonymous volume because the findings are copied out after the agent exits and a
@@ -138,6 +145,15 @@ class DspyAgent(Framework):
             scratch={BROWSER_SCRATCH: f"size={BROWSER_SCRATCH_SIZE}"},
             user=AGENT_USER,
         )
+        if self._kb:
+            # Bind-mount the persistent host store dir. It is the one writable host path the
+            # sandbox gets, added only for a run that asked for cross-run memory; it holds generic
+            # technique tallies, no target data. The container runs as a non-root uid that does not
+            # own the host dir, so the dir is made writable by it.
+            kb_dir = Path(self._kb)
+            kb_dir.mkdir(parents=True, exist_ok=True)
+            kb_dir.chmod(0o777)  # the non-root agent uid, not the host owner, must write this dir
+            guard.setdefault("volumes", []).append(f"{kb_dir}:{KB_MOUNT}:rw")
         self._hardening = hardening.describe(guard)
         self._container = run.fence.client.containers.run(
             self._image,

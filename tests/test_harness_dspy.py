@@ -1285,12 +1285,50 @@ def test_adapter_forwards_the_callback_base(monkeypatch: pytest.MonkeyPatch) -> 
     assert dspy_agent.DspyAgent()._callback == ""
 
 
-def test_adapter_forwards_the_kb_path(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_adapter_reads_the_kb_host_dir(monkeypatch: pytest.MonkeyPatch) -> None:
     # Set only for a run that wants cross-run memory; empty otherwise, so parity is unchanged.
-    monkeypatch.setenv("DSPY_KB_PATH", "/out/kb.json")
-    assert dspy_agent.DspyAgent()._kb == "/out/kb.json"
+    monkeypatch.setenv("DSPY_KB_PATH", "/srv/kb")
+    assert dspy_agent.DspyAgent()._kb == "/srv/kb"
     monkeypatch.delenv("DSPY_KB_PATH", raising=False)
     assert dspy_agent.DspyAgent()._kb == ""
+
+
+def test_adapter_bind_mounts_the_kb_dir_only_when_configured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_container_run(image: str, **kwargs: Any) -> SimpleNamespace:
+        captured["image"] = image
+        captured.update(kwargs)
+        return SimpleNamespace()
+
+    def make_run() -> SimpleNamespace:
+        return SimpleNamespace(
+            run_dir=tmp_path,
+            run_id="r1",
+            targets=[SimpleNamespace(url="http://webgoat.test:3003")],
+            model="openrouter/deepseek/deepseek-v4.1-flash",
+            rules=lambda: "rules",
+            scope=SimpleNamespace(mode="active", max_requests=40, memory="1g", cpus=1, pids=256),
+            fence=SimpleNamespace(
+                client=SimpleNamespace(containers=SimpleNamespace(run=fake_container_run)),
+                network="net",
+            ),
+        )
+
+    kb_dir = tmp_path / "store"
+    monkeypatch.setenv("DSPY_KB_PATH", str(kb_dir))
+    dspy_agent.DspyAgent().start(make_run())
+    assert captured["environment"]["DSPY_KB"] == "/kb/kb.json"  # the container-side store path
+    assert f"{kb_dir}:/kb:rw" in captured["volumes"]  # the persistent host dir is bind-mounted
+    assert kb_dir.is_dir() and (kb_dir.stat().st_mode & 0o777) == 0o777  # writable by the agent uid
+
+    captured.clear()
+    monkeypatch.delenv("DSPY_KB_PATH", raising=False)
+    dspy_agent.DspyAgent().start(make_run())
+    assert "DSPY_KB" not in captured["environment"]  # unset: no store path
+    assert all(":/kb:" not in vol for vol in captured.get("volumes", []))  # and no mount: parity
 
 
 def test_runner_catalog_off_scores_the_model_alone(
