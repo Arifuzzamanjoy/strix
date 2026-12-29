@@ -87,6 +87,13 @@ class DspyAgent(Framework):
         # the run. Empty means the agent keeps no cross-run store, so an ordinary run and the
         # recorded grids are unchanged; this only adds a prior.
         self._kb = os.environ.get("DSPY_KB_PATH", "")
+        # The runner reads these two from its own container env, so the adapter forwards them in.
+        # DSPY_FUZZ (default off) turns the fuzz-and-replay tool on; DSPY_RECON (default on in the
+        # runner) is carried only to turn active recon off. Both are forwarded only when the
+        # launching shell set them, so a default run's container env is untouched and the recorded
+        # grids stay byte-identical. The ablation sets them per arm to read each capability alone.
+        self._fuzz = os.environ.get("DSPY_FUZZ", "")
+        self._recon = os.environ.get("DSPY_RECON", "")
         self._container: Any = None
         self._run_dir: Path | None = None
         # What confinement the container actually ran under, recorded so a result says so
@@ -134,6 +141,13 @@ class DspyAgent(Framework):
         # container path, which the bind-mount below backs with the persistent host dir.
         if self._kb:
             env["DSPY_KB"] = f"{KB_MOUNT}/{KB_FILE}"
+        # Forwarded only when the launching shell set them (see __init__): a default run's container
+        # env is unchanged, so the recorded grids stay byte-identical, while the ablation can enable
+        # fuzz or disable recon one arm at a time.
+        if self._fuzz:
+            env["DSPY_FUZZ"] = self._fuzz
+        if self._recon:
+            env["DSPY_RECON"] = self._recon
         # Confinement comes from harness.hardening, not from this adapter: every capability
         # dropped, no-new-privileges, a read-only root, and non-root inside. ``/out`` is an
         # anonymous volume because the findings are copied out after the agent exits and a

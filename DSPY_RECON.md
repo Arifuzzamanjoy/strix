@@ -65,6 +65,15 @@ spent, read back from the recon entry, so the 40-request cap still counts every 
 and the catalog floor is never touched. When there is no room, active recon spends nothing and
 returns an empty surface.
 
+Active recon is on by default. One toggle, `DSPY_RECON`, turns it off (`DSPY_RECON=0`); unset or any
+other value leaves it on. Off, the call site returns the same empty surface a no-room crawl does, so
+nothing downstream shifts and no target request is made. The default-on means a run that sets
+nothing, and so every recorded grid, is byte-identical to before the toggle existed. The toggle is
+there only so the ablation can read active recon's own contribution against a baseline with it off.
+`active_recon_enabled()` is the one place that reads the variable. The adapter carries `DSPY_RECON`
+into the container only when the launching shell set it (the runner reads it from its own env), so a
+default run's container environment is untouched.
+
 ## 4. Validation (free checks)
 
 - `tests/test_harness_dspy.py` covers the new functions: `extract_endpoints` finds routes and
@@ -77,10 +86,15 @@ returns an empty surface.
 
 ## 5. Running it live
 
-Active recon needs no flag and no extra infrastructure: it runs on every DSPY run, against whatever
-target the run points at, inside the existing budget. There is nothing separate to launch. A live
-run against a single-page target (Juice Shop is one) is where its value shows, because that is where
-the HTML shell hides the routes; the fenced launch is the ordinary one.
+Active recon needs no extra infrastructure and is on by default: an ordinary DSPY run crawls the
+bundle against whatever target the run points at, inside the existing budget, with nothing separate
+to launch. A live run against a single-page target (Juice Shop is one) is where its value shows,
+because that is where the HTML shell hides the routes; the fenced launch is the ordinary one.
+
+To measure what active recon adds, the ablation runs one arm with `DSPY_RECON=0` (recon off,
+everything else at its default) as the baseline, and one arm with it left on; the difference in
+proven and real-exploit counts is recon's contribution. Setting `DSPY_RECON=0` in the launching
+shell is enough: the adapter forwards it into the container for that run only.
 
 ## 6. Limits
 

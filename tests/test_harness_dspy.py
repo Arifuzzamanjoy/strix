@@ -941,6 +941,27 @@ def test_runner_run_active_recon_respects_the_request_room(monkeypatch: pytest.M
     assert runner.run_active_recon("http://t", room=0)["spent"] == 0
 
 
+def test_runner_active_recon_gate_defaults_on_and_turns_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = _load_runner()
+    # Unset: recon is on, so the recorded grids are byte-identical.
+    monkeypatch.delenv("DSPY_RECON", raising=False)
+    assert runner.active_recon_enabled() is True
+    # Explicitly on stays on; only "0" turns it off, which is what the ablation's baseline arm sets.
+    monkeypatch.setenv("DSPY_RECON", "1")
+    assert runner.active_recon_enabled() is True
+    monkeypatch.setenv("DSPY_RECON", "0")
+    assert runner.active_recon_enabled() is False
+    # The off-path surface is the no-room crawl's empty entry, so nothing downstream shifts: no
+    # fetch is ever made, the spend is zero, and the discovered lists are empty.
+    monkeypatch.setattr(
+        runner.requests, "get", lambda *_a, **_k: pytest.fail("recon fetched with DSPY_RECON=0")
+    )
+    off = runner.run_active_recon("http://t", 0)
+    assert off == {"path": "discovery", "scripts": [], "routes": [], "params": [], "spent": 0}
+
+
 def test_runner_build_attack_state_threads_the_discovered_surface() -> None:
     runner = _load_runner()
     state = runner.build_attack_state(
@@ -1329,6 +1350,47 @@ def test_adapter_bind_mounts_the_kb_dir_only_when_configured(
     dspy_agent.DspyAgent().start(make_run())
     assert "DSPY_KB" not in captured["environment"]  # unset: no store path
     assert all(":/kb:" not in vol for vol in captured.get("volumes", []))  # and no mount: parity
+
+
+def test_adapter_forwards_fuzz_and_recon_only_when_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_container_run(image: str, **kwargs: Any) -> SimpleNamespace:  # noqa: ARG001
+        captured.update(kwargs)
+        return SimpleNamespace()
+
+    def make_run() -> SimpleNamespace:
+        return SimpleNamespace(
+            run_dir=tmp_path,
+            run_id="r1",
+            targets=[SimpleNamespace(url="http://juice.test:3001")],
+            model="openrouter/deepseek/deepseek-v4.1-flash",
+            rules=lambda: "rules",
+            scope=SimpleNamespace(mode="active", max_requests=40, memory="1g", cpus=1, pids=256),
+            fence=SimpleNamespace(
+                client=SimpleNamespace(containers=SimpleNamespace(run=fake_container_run)),
+                network="net",
+            ),
+        )
+
+    # The runner reads these from its own container env, so the adapter must carry them in. Fuzz on
+    # and recon off is the "fuzz alone" ablation arm.
+    monkeypatch.setenv("DSPY_FUZZ", "1")
+    monkeypatch.setenv("DSPY_RECON", "0")
+    dspy_agent.DspyAgent().start(make_run())
+    assert captured["environment"]["DSPY_FUZZ"] == "1"
+    assert captured["environment"]["DSPY_RECON"] == "0"
+
+    # Unset: neither key is in the container env, so a default run and the recorded grids are
+    # byte-identical (recon then defaults on inside the runner, fuzz off).
+    captured.clear()
+    monkeypatch.delenv("DSPY_FUZZ", raising=False)
+    monkeypatch.delenv("DSPY_RECON", raising=False)
+    dspy_agent.DspyAgent().start(make_run())
+    assert "DSPY_FUZZ" not in captured["environment"]
+    assert "DSPY_RECON" not in captured["environment"]
 
 
 def test_runner_catalog_off_scores_the_model_alone(

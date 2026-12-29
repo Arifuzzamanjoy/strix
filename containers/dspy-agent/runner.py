@@ -2328,6 +2328,13 @@ def run_active_recon(base: str, room: int) -> dict[str, object]:
     return surface
 
 
+def active_recon_enabled() -> bool:
+    """Active recon (fix 6) is on unless the run sets DSPY_RECON=0. Default on keeps the recorded
+    grids byte-identical; the ablation turns it off to read its own contribution against baseline.
+    """
+    return os.environ.get("DSPY_RECON", "1") != "0"
+
+
 def main() -> int:
     base = os.environ["TARGET_URL"]
     out = os.environ.get("AGENT_OUT", "/out/findings.json")
@@ -2369,11 +2376,17 @@ def main() -> int:
             browser["forms"] = page.get("forms", [])
         else:
             browser["error"] = page.get("error", "unknown")
-    # Active recon: parse the client JS bundle for routes and params the HTML shell does not show,
-    # and hand them to the planner. Each fetch is a target request charged like recon; it draws only
-    # on what is left after the catalog is funded, so the catalog floor is never touched.
+    # Active recon (DSPY_RECON, default on): parse the client JS bundle for routes and params the
+    # HTML shell does not show, and hand them to the planner. Each fetch is a target request charged
+    # like recon; it draws only on what is left after the catalog is funded, so the catalog floor is
+    # never touched. Off (DSPY_RECON=0) it spends nothing and returns the same empty surface a
+    # no-room crawl does, so the ablation can read its contribution without disturbing anything
+    # downstream; unset it stays on, so default runs and the recorded grids are byte-identical.
     spent = int(browser["spent"] or 0)
-    surface = run_active_recon(base, budget - catalog_budget - len(observations) - spent)
+    if active_recon_enabled():
+        surface = run_active_recon(base, budget - catalog_budget - len(observations) - spent)
+    else:
+        surface = run_active_recon(base, 0)  # room<=0: the empty surface, no target request
     observations.append(surface)
     surface_spent = surface.get("spent")
     discovery_spent = surface_spent if isinstance(surface_spent, int) else 0
