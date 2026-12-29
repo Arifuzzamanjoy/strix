@@ -1,0 +1,16 @@
+{
+  "target": "http://juice.test:3001",
+  "scope": "scope-step3-parity.json",
+  "frameworks": [
+    "strix"
+  ],
+  "models": [
+    "openrouter/deepseek/deepseek-v4.1-flash"
+  ],
+  "repeats": 5,
+  "fresh_target": true,
+  "budget_usd": 1.5,
+  "margin_usd": 0.25,
+  "min_cell_usd": 0.12,
+  "out": "pentest_runs/step3-strix"
+}

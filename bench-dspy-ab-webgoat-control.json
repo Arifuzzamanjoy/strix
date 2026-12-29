@@ -1,0 +1,13 @@
+{
+  "target": "http://webgoat.test:3003",
+  "scope": "scope-webgoat-parity.json",
+  "frameworks": ["dspy"],
+  "models": ["openrouter/deepseek/deepseek-v4.1-flash"],
+  "repeats": 8,
+  "dspy_catalog": false,
+  "fresh_target": false,
+  "budget_usd": 0.25,
+  "margin_usd": 0.05,
+  "min_cell_usd": 0.05,
+  "out": "pentest_runs/ab-webgoat-control"
+}

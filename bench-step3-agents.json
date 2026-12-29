@@ -1,0 +1,19 @@
+{
+  "target": "http://juice.test:3001",
+  "scope": "scope-step3-parity.json",
+  "frameworks": [
+    "dspy",
+    "cairn"
+  ],
+  "models": [
+    "openrouter/deepseek/deepseek-v4.1-flash"
+  ],
+  "repeats": 20,
+  "dspy_catalog": false,
+  "cairn_image": "cairn-worker-lite:pi",
+  "fresh_target": true,
+  "budget_usd": 1.5,
+  "margin_usd": 0.25,
+  "min_cell_usd": 0.04,
+  "out": "pentest_runs/step3-agents"
+}
