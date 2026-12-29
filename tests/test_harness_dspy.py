@@ -888,6 +888,123 @@ def test_runner_technique_tool_is_free_and_forges_on_demand() -> None:
     assert "forged alg=none token:" in out  # the tool forges from a captured token on demand
 
 
+def test_runner_extract_endpoints_finds_routes_and_params_and_drops_assets() -> None:
+    runner = _load_runner()
+    text = (
+        'a="/rest/products/search?q=1" b="/api/Users/" c="/assets/main.css" '
+        "d=\"/runtime.js\" e='/api/Feedbacks?limit=5&sort=id'"
+    )
+    routes, params = runner.extract_endpoints(text)
+    assert "/rest/products/search" in routes and "/api/Users/" in routes
+    assert "/api/Feedbacks" in routes
+    # Static assets are dropped: they are noise, not attack surface.
+    assert "/assets/main.css" not in routes and "/runtime.js" not in routes
+    assert "q" in params and "limit" in params and "sort" in params
+
+
+def test_runner_discover_surface_crawls_bundles_within_budget() -> None:
+    runner = _load_runner()
+    pages = {
+        "/": '<html><script src="/main.js"></script><script src="https://cdn/x.js"></script></html>',
+        "/main.js": 'fetch("/rest/admin/application-version");r("/api/Baskets/1?id=2")',
+    }
+    seen: list[str] = []
+
+    def fetch(path: str) -> tuple[int, str]:
+        seen.append(path)
+        return 200, pages.get(path, "")
+
+    surface = runner.discover_surface(fetch)
+    assert surface["path"] == "discovery"
+    assert surface["scripts"] == ["/main.js"]  # the cross-origin cdn script is skipped
+    assert "/rest/admin/application-version" in surface["routes"]
+    assert "/api/Baskets/1" in surface["routes"] and "id" in surface["params"]
+    assert surface["spent"] == 2 and seen == ["/", "/main.js"]  # homepage + one bundle
+
+
+def test_runner_run_active_recon_respects_the_request_room(monkeypatch: pytest.MonkeyPatch) -> None:
+    runner = _load_runner()
+    calls: list[str] = []
+    html = '<script src="/a.js"></script><script src="/b.js"></script><script src="/c.js"></script>'
+
+    def fake_get(url: str, timeout: float) -> Any:  # noqa: ARG001
+        calls.append(url)
+        return SimpleNamespace(status_code=200, text=html if url.endswith("/") else '"/rest/x"')
+
+    monkeypatch.setattr(runner.requests, "get", fake_get)
+    # Room below the cap bounds it: 2 requests means homepage plus one bundle only.
+    surface = runner.run_active_recon("http://t", room=2)
+    assert surface["spent"] == 2 and len(calls) == 2
+    # No room at all: nothing is fetched.
+    assert runner.run_active_recon("http://t", room=0)["spent"] == 0
+
+
+def test_runner_build_attack_state_threads_the_discovered_surface() -> None:
+    runner = _load_runner()
+    state = runner.build_attack_state(
+        [{"method": "GET", "path": "/api/Users/1", "status": 200}],
+        [{"title": "IDOR"}],
+        ["/rest/admin", "/api/SecurityQuestions"],
+        ["searchQuery"],
+    )
+    # Discovered routes are unprobed leads kept apart from endpoints actually reached.
+    assert state.discovered == ["/rest/admin", "/api/SecurityQuestions"]
+    assert "GET /api/Users/1" in state.endpoints
+    # Discovered params join the inputs worth attacking.
+    assert "searchQuery" in state.inputs
+    rendered = runner.render_attack_state(state)
+    assert "discovered routes (unprobed): /rest/admin, /api/SecurityQuestions" in rendered
+
+
+def test_runner_react_memory_seeds_the_attack_state_from_discovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = _load_runner()
+    monkeypatch.setattr(runner, "configure_lm", lambda *_a, **_k: None)
+    monkeypatch.setattr(runner, "browser_available", lambda: False)
+    resp = SimpleNamespace(status_code=200, text='{"id": 2}', headers={})
+    monkeypatch.setattr(runner.requests, "Session", lambda: _FakeSession(get_resp=resp))
+    planner_states: list[str] = []
+    agent_states: list[str] = []
+    monkeypatch.setitem(sys.modules, "dspy", _fake_dspy_for_memory(planner_states, agent_states))
+
+    observations = [
+        {"path": "discovery", "routes": ["/rest/admin", "/api/SecurityQuestions"], "params": ["id"]}
+    ]
+    runner.react_memory(
+        "m", "http://gw/llm", "rules", "http://t", "active", observations, "base plan", budget=12
+    )
+    # Round one already plans against the mapped surface, not an empty state.
+    assert "discovered routes (unprobed)" in planner_states[0]
+    assert "/rest/admin" in planner_states[0] and "inputs seen: id" in planner_states[0]
+
+
+def test_runner_main_runs_active_recon_and_records_the_surface(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = _load_runner()
+    bundle = 'x("/rest/admin/application-version");y("/api/Feedbacks?limit=1")'
+
+    def fake_get(url: str, timeout: float) -> Any:  # noqa: ARG001
+        if url.endswith("/main.js"):
+            return SimpleNamespace(status_code=200, text=bundle)
+        if url.endswith("/"):
+            return SimpleNamespace(status_code=200, text='<script src="/main.js"></script>')
+        return SimpleNamespace(status_code=200, text="ok")
+
+    monkeypatch.setattr(runner.requests, "get", fake_get)
+    out = tmp_path / "findings.json"
+    monkeypatch.setenv("TARGET_URL", "http://juice.test:3001")
+    monkeypatch.setenv("AGENT_OUT", str(out))
+    monkeypatch.setenv("AGENT_MOCK", "1")
+    monkeypatch.setenv("AGENT_CATALOG", "0")
+    assert runner.main() == 0
+    data = json.loads(out.read_text(encoding="utf-8"))
+    disc = [o for o in data["observations"] if o.get("path") == "discovery"]
+    assert disc and "/rest/admin/application-version" in disc[0]["routes"]
+    assert "limit" in disc[0]["params"] and disc[0]["spent"] >= 2  # homepage + the bundle
+
+
 def test_runner_callback_tool_confirms_an_out_of_band_hit() -> None:
     # End to end against a real collaborator: mint a url, phone home to it, confirm the hit. This
     # is the one proof a blind bug ever gets, so the tool records it into the sink for verify.

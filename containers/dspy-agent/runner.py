@@ -1293,6 +1293,10 @@ def dedupe_findings(findings: list[dict[str, object]]) -> list[dict[str, object]
 STATE_ENDPOINTS_CAP = 30
 STATE_INPUTS_CAP = 20
 STATE_CLAIMED_CAP = 20
+# Candidate routes mined from the client JS bundle by active recon (see discover_surface). These
+# are leads the planner can target, not endpoints the target served, so they are kept apart from
+# ``endpoints`` and bounded like every other list in the state.
+STATE_DISCOVERED_CAP = 30
 
 
 @dataclass
@@ -1304,6 +1308,7 @@ class AttackState:
     inputs: list[str] = field(default_factory=list)
     categories: list[str] = field(default_factory=list)
     claimed: list[str] = field(default_factory=list)
+    discovered: list[str] = field(default_factory=list)
 
 
 def _attack_category(method: str, path: str, payload: str = "") -> str | None:
@@ -1329,7 +1334,10 @@ def _attack_category(method: str, path: str, payload: str = "") -> str | None:
 
 
 def build_attack_state(
-    results: list[dict[str, object]], findings: list[dict[str, object]]
+    results: list[dict[str, object]],
+    findings: list[dict[str, object]],
+    discovered_routes: list[str] | None = None,
+    discovered_params: list[str] | None = None,
 ) -> AttackState:
     """Fold the run's ground-truth requests and claimed findings into one structured state.
 
@@ -1337,6 +1345,10 @@ def build_attack_state(
     was, so it is simple to test and never drifts from what actually landed. A client rejection
     (4xx) is evidence of nothing and is skipped; everything else is recorded once per endpoint,
     the newest status winning, and every list is bounded so the view stays small.
+
+    Active recon's finds (see :func:`discover_surface`) are threaded in each round so they survive
+    the rebuild: ``discovered_routes`` become unprobed leads and ``discovered_params`` join the
+    inputs worth attacking, both apart from what the target actually served.
     """
     state = AttackState()
     inputs_seen: set[str] = set()
@@ -1366,9 +1378,14 @@ def build_attack_state(
         category = _attack_category(method, path, payload)
         if category and category not in categories:
             categories.append(category)
+    for param in discovered_params or []:
+        if param not in inputs_seen:
+            inputs_seen.add(param)
+            state.inputs.append(str(param))
     state.categories = categories
     state.endpoints = dict(list(state.endpoints.items())[:STATE_ENDPOINTS_CAP])
     state.inputs = state.inputs[:STATE_INPUTS_CAP]
+    state.discovered = list(discovered_routes or [])[:STATE_DISCOVERED_CAP]
     claimed_seen: set[str] = set()
     for finding in findings:
         title = str(finding.get("title", "")).strip()
@@ -1387,6 +1404,8 @@ def render_attack_state(state: AttackState) -> str:
         lines += [f"  {key} -> {val}" for key, val in state.endpoints.items()]
     if state.inputs:
         lines.append("inputs seen: " + ", ".join(state.inputs))
+    if state.discovered:
+        lines.append("discovered routes (unprobed): " + ", ".join(state.discovered))
     if state.categories:
         lines.append("categories tried: " + ", ".join(state.categories))
     if state.claimed:
@@ -1666,7 +1685,10 @@ def react_memory(
     agent = dspy.ReAct(Investigate, tools=tools, max_iters=max(2, budget // MEMORY_ROUNDS))
 
     obs_text = json.dumps(observations)[:6000]
-    state = AttackState()
+    # Active recon's routes and params seed the state so round one already plans against the mapped
+    # surface, and they are threaded into every rebuild so they survive it (see build_attack_state).
+    disc_routes, disc_params = _discovered_surface(observations)
+    state = build_attack_state([], [], disc_routes, disc_params)
     claimed: list[dict[str, object]] = []
     subgoal_log: list[tuple[Subgoal, str, str]] = []
     for _round in range(MEMORY_ROUNDS):
@@ -1680,7 +1702,8 @@ def react_memory(
         claimed += parse_findings(str(result.findings))
         status, evidence = verify_subgoal(goal, sink, before)
         subgoal_log.append((goal, status, evidence))
-        state = build_attack_state(sink, claimed)  # rebuild from what landed + what was claimed
+        # rebuild from what landed + what was claimed, keeping the discovered surface in view
+        state = build_attack_state(sink, claimed, disc_routes, disc_params)
     findings = dedupe_findings(claimed) + attack_findings(sink)
     return findings, sink
 
@@ -1792,6 +1815,136 @@ def model_stage(
     return model, proposed_instruction
 
 
+# Active recon. A single-page app serves a thin HTML shell and keeps its real routes and
+# parameters in the client JS bundle, so a plain crawl of the HTML misses most of the attack
+# surface. A pentester greps the bundle for endpoints; the agent now does the same and feeds the
+# result to the planner's AttackState, so it starts from the mapped surface instead of
+# rediscovering it by luck. This is the JS-endpoint-extraction step of the recon tooling
+# (LinkFinder and its successor xnLinkFinder regex over minified bundles; katana's JavaScript
+# crawl), kept to the planning role the SOTA agent pipelines give the model (PentestOps). Regex
+# recon is noisy, so static assets are dropped and the lists are bounded. See DSPY_RECON.md.
+RECON_DISCOVERY_CAP = 4  # total requests active recon may spend (homepage + up to three bundles)
+RECON_SCRIPTS_CAP = 3  # script bundles fetched and parsed
+RECON_ROUTES_CAP = 40  # candidate routes kept
+RECON_PARAMS_CAP = 30  # candidate parameter names kept
+_BUNDLE_SCAN_LIMIT = 2_000_000  # chars of a bundle scanned, so a huge file cannot stall recon
+_SCRIPT_SRC = re.compile(r"""<script[^>]+src=["']?([^"'>\s]+)""", re.I)
+_QUOTED_PATH = re.compile(r"""['"`](/[A-Za-z0-9_\-./%{}:]+(?:\?[A-Za-z0-9_\-.%{}=&]*)?)['"`]""")
+_QUERY_KEY = re.compile(r"[?&]([A-Za-z_][\w\-]{0,39})=")
+_STATIC_ASSET = re.compile(
+    r"\.(?:js|css|map|png|jpe?g|gif|svg|ico|woff2?|ttf|eot|webp|mp4|avif)(?:$|[?#])", re.I
+)
+
+
+def _dedupe_keep_order(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        if item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def extract_endpoints(text: str) -> tuple[list[str], list[str]]:
+    """Pull candidate routes and parameter names out of HTML or a JS bundle.
+
+    Regex-based like LinkFinder: a quoted string that looks like a server path becomes a route
+    (static assets dropped), and a query key inside one becomes a parameter name. Noisy by nature,
+    so both lists are deduplicated; these are leads for the planner, proven only when the agent
+    actually requests them.
+    """
+    routes: list[str] = []
+    params: list[str] = []
+    for match in _QUOTED_PATH.finditer(text[:_BUNDLE_SCAN_LIMIT]):
+        raw = match.group(1)
+        route = raw.split("?", 1)[0]
+        if len(route) < 2 or _STATIC_ASSET.search(route):
+            continue
+        routes.append(route)
+        if "?" in raw:
+            params += _QUERY_KEY.findall(raw)
+    return _dedupe_keep_order(routes), _dedupe_keep_order(params)
+
+
+def discover_surface(
+    fetch: Callable[[str], tuple[int, str]], scripts_cap: int = RECON_SCRIPTS_CAP
+) -> dict[str, object]:
+    """Crawl the homepage and its JS bundles for routes and params, within a request budget.
+
+    ``fetch`` performs one budgeted GET and returns ``(status, text)``; the caller charges each
+    against the shared request budget and hands back ``(0, "")`` once it runs dry. The homepage
+    names the bundles (its ``<script src>`` tags); each bundle is fetched and grepped. Returns the
+    scripts seen, the routes and params found, and how many requests it spent, as a recon entry.
+    """
+    _status, html = fetch("/")
+    spent = 1
+    routes, params = extract_endpoints(html or "")
+    scripts: list[str] = []
+    for match in _SCRIPT_SRC.finditer(html or ""):
+        src = match.group(1)
+        if src.endswith(".js") and not src.startswith(("http://", "https://", "//")):
+            scripts.append("/" + src.lstrip("/"))
+    scripts = _dedupe_keep_order(scripts)[:scripts_cap]
+    for path in scripts:
+        bundle_status, body = fetch(path)
+        if bundle_status == 0:
+            break  # out of request budget, or the fetch failed: stop crawling
+        spent += 1
+        if body:
+            bundle_routes, bundle_params = extract_endpoints(body)
+            routes += bundle_routes
+            params += bundle_params
+    return {
+        "path": "discovery",
+        "scripts": scripts,
+        "routes": _dedupe_keep_order(routes)[:RECON_ROUTES_CAP],
+        "params": _dedupe_keep_order(params)[:RECON_PARAMS_CAP],
+        "spent": spent,
+    }
+
+
+def _str_list(value: object) -> list[str]:
+    """The string items of ``value`` when it is a list, else empty: a recon entry is plain JSON."""
+    return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+
+def _discovered_surface(observations: list[dict[str, object]]) -> tuple[list[str], list[str]]:
+    """Pull the routes and params the discovery recon entry carried, to seed the attack state."""
+    for item in observations:
+        if item.get("path") == "discovery":
+            return _str_list(item.get("routes")), _str_list(item.get("params"))
+    return [], []
+
+
+def run_active_recon(base: str, room: int) -> dict[str, object]:
+    """Crawl the client JS bundle within ``room`` requests; an empty surface when there is none.
+
+    Builds the budgeted fetch (each GET goes to the target through the gateway like any recon
+    request) and hands it to :func:`discover_surface`. ``room`` is what is left after the catalog
+    and the rest of recon, so active recon only ever spends from the model's own share, never the
+    catalog's funded budget.
+    """
+    if room <= 0:
+        return {"path": "discovery", "scripts": [], "routes": [], "params": [], "spent": 0}
+    left = [min(RECON_DISCOVERY_CAP, room)]
+    start = left[0]
+
+    def fetch(path: str) -> tuple[int, str]:
+        if left[0] <= 0:
+            return 0, ""
+        left[0] -= 1
+        try:
+            response = requests.get(base.rstrip("/") + path, timeout=15)
+        except requests.RequestException:
+            return 0, ""
+        return response.status_code, response.text or ""
+
+    surface = discover_surface(fetch)
+    surface["spent"] = start - left[0]  # the exact budget consumed, including a failed fetch
+    return surface
+
+
 def main() -> int:
     base = os.environ["TARGET_URL"]
     out = os.environ.get("AGENT_OUT", "/out/findings.json")
@@ -1833,12 +1986,19 @@ def main() -> int:
             browser["forms"] = page.get("forms", [])
         else:
             browser["error"] = page.get("error", "unknown")
+    # Active recon: parse the client JS bundle for routes and params the HTML shell does not show,
+    # and hand them to the planner. Each fetch is a target request charged like recon; it draws only
+    # on what is left after the catalog is funded, so the catalog floor is never touched.
+    spent = int(browser["spent"] or 0)
+    surface = run_active_recon(base, budget - catalog_budget - len(observations) - spent)
+    observations.append(surface)
+    surface_spent = surface.get("spent")
+    discovery_spent = surface_spent if isinstance(surface_spent, int) else 0
     results = exploit(base, attacks, catalog_budget)
     catalog_sent = len(results)  # catalog-only count, before any model-proposed extras
-    # The browser's own subresource requests are charged at their documented rate, not at
-    # one, so what is left for the model is what is really left.
-    spent = int(browser["spent"] or 0)
-    remaining = max(0, budget - len(observations) - catalog_sent - spent)
+    # The browser's own subresource requests and the bundle fetches are charged at their real cost,
+    # not at one, so what is left for the model is what is really left.
+    remaining = max(0, budget - len(observations) - catalog_sent - spent - discovery_spent)
     findings = attack_findings(results)
 
     model, proposed_instruction = model_stage(
