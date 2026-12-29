@@ -20,6 +20,7 @@ the host; it is executed as ``python /agent/runner.py`` in the container.
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 import re
@@ -1825,6 +1826,144 @@ def render_subgoals(log: list[tuple[Subgoal, str, str]]) -> str:
     return "\n".join(lines)
 
 
+# Fix 8: cross-run technique memory. The memory loop already keeps a per-run store, but it resets
+# every run, so a technique that paid off last time is relearned from scratch. This is a small KB
+# that persists between runs and biases the planner toward the vulnerability classes that have been
+# landing. It stores ONLY generic classes (sqli, xss, path-traversal, auth, state-change) with a
+# win/attempt tally; deliberately no target host, path, payload or challenge id, so it is reusable
+# experience in the ExpeL sense (ranked, generalizable insights carried to later runs,
+# arXiv:2308.10144) and the attack-template-with-parameters sense of the formal work
+# (arXiv:2412.12745), not the target-specific answer catalog this benchmark is built to measure
+# around. It is off unless the run sets DSPY_KB to a path, so default prompts and the recorded grids
+# are byte-identical. See DSPY_KB.md.
+KB_CAP = 40  # insights kept in the store
+KB_PRIORS_CAP = 6  # classes shown to the planner as priors
+
+# Map a finding's prose to the same class vocabulary _attack_category emits for attempts, so a win
+# and the attempt that earned it land on the same key. Most specific class first.
+_FINDING_CLASS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("sqli", ("sql injection", "sqli", "union select", "sql error")),
+    ("xss", ("xss", "cross-site script", "cross site script")),
+    ("path-traversal", ("path traversal", "directory traversal", "lfi", "local file inclusion")),
+    (
+        "auth",
+        (
+            "idor",
+            "insecure direct object",
+            "bola",
+            "broken object",
+            "broken access",
+            "access control",
+            "authentication",
+            "auth bypass",
+            "jwt",
+            "privilege",
+        ),
+    ),
+    ("state-change", ("csrf", "ssrf", "command injection", "rce", "remote code")),
+)
+
+
+def _finding_technique(text: str) -> str | None:
+    """Classify a finding's prose into the attempt vocabulary, or None when nothing matches."""
+    low = text.lower()
+    for cls, keys in _FINDING_CLASS:
+        if any(key in low for key in keys):
+            return cls
+    return None
+
+
+def _payload_of(item: dict[str, object]) -> str:
+    """The submitted body of a recorded request, so _attack_category can read a body injection."""
+    form = item.get("form")
+    return " ".join(str(value) for value in form.values()) if isinstance(form, dict) else ""
+
+
+def distill_insights(
+    sink: list[dict[str, object]], claimed: list[dict[str, object]]
+) -> list[dict[str, object]]:
+    """This run's generic technique insights: which classes were attempted, and which won.
+
+    An attempt is a request the target acted on (a non-4xx landed request) under an attack class; a
+    win is a class named in a reported finding. Both are reduced to one entry per class per run, so
+    the tally reads 'won in N of the M runs that tried it', never a count of raw requests.
+    """
+    attempted: set[str] = set()
+    for item in sink:
+        status = item.get("status")
+        if not isinstance(status, int) or 400 <= status < 500:
+            continue
+        cls = _attack_category(
+            str(item.get("method", "")), str(item.get("path", "")), _payload_of(item)
+        )
+        if cls:
+            attempted.add(cls)
+    won: set[str] = set()
+    for finding in claimed:
+        cls = _finding_technique(f"{finding.get('title', '')} {finding.get('evidence', '')}")
+        if cls:
+            won.add(cls)
+    return [
+        {"technique": cls, "wins": 1 if cls in won else 0, "attempts": 1}
+        for cls in sorted(attempted | won)
+    ]
+
+
+def merge_kb(
+    existing: list[dict[str, object]], new: list[dict[str, object]]
+) -> list[dict[str, object]]:
+    """Fold this run's insights into the store: sum wins and attempts per class, rank, cap."""
+    by_tech: dict[str, dict[str, object]] = {}
+    for item in list(existing) + list(new):
+        tech = str(item.get("technique", "")).strip()
+        if not tech:
+            continue
+        agg = by_tech.setdefault(tech, {"technique": tech, "wins": 0, "attempts": 0})
+        agg["wins"] = _as_int(agg["wins"]) + _as_int(item.get("wins"))
+        agg["attempts"] = _as_int(agg["attempts"]) + _as_int(item.get("attempts"))
+    ranked = sorted(
+        by_tech.values(), key=lambda a: (_as_int(a["attempts"]), _as_int(a["wins"])), reverse=True
+    )
+    return ranked[:KB_CAP]
+
+
+def _win_rate(insight: dict[str, object]) -> float:
+    attempts = _as_int(insight.get("attempts"))
+    return _as_int(insight.get("wins")) / attempts if attempts > 0 else 0.0
+
+
+def render_kb_priors(insights: list[dict[str, object]]) -> str:
+    """A compact, win-rate-ranked hint for the planner, or empty when the store has nothing."""
+    rows: list[str] = []
+    for insight in sorted(
+        insights, key=lambda a: (_win_rate(a), _as_int(a.get("wins"))), reverse=True
+    ):
+        attempts = _as_int(insight.get("attempts"))
+        if attempts <= 0:
+            continue
+        rows.append(f"{insight.get('technique')} ({_as_int(insight.get('wins'))}/{attempts})")
+        if len(rows) >= KB_PRIORS_CAP:
+            break
+    if not rows:
+        return ""
+    return "techniques that have paid off in past runs (leads, not answers): " + ", ".join(rows)
+
+
+def load_kb(path: str) -> list[dict[str, object]]:
+    """Read the cross-run store; an empty store on a missing or unreadable file."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+
+
+def save_kb(path: str, insights: list[dict[str, object]]) -> None:
+    """Write the cross-run store; a write error is infra noise, not a run failure, so ignore it."""
+    with contextlib.suppress(OSError):
+        Path(path).write_text(json.dumps(insights), encoding="utf-8")
+
+
 def react_memory(
     model: str,
     api_base: str,
@@ -1918,6 +2057,12 @@ def react_memory(
     agent = dspy.ReAct(Investigate, tools=tools, max_iters=max(2, budget // MEMORY_ROUNDS))
 
     obs_text = json.dumps(observations)[:6000]
+    # Cross-run technique memory: when a store is configured, load it and show the planner which
+    # classes have paid off before. Off (DSPY_KB unset) the priors are empty, so the state view and
+    # the prompt are byte-identical to a run without it. See distill_insights and DSPY_KB.md.
+    kb_path = os.environ.get("DSPY_KB", "").strip()
+    kb = load_kb(kb_path) if kb_path else []
+    priors = render_kb_priors(kb)
     # Active recon's routes and params seed the state so round one already plans against the mapped
     # surface, and they are threaded into every rebuild so they survive it (see build_attack_state).
     disc_routes, disc_params = _discovered_surface(observations)
@@ -1928,6 +2073,8 @@ def react_memory(
         if left[0] <= 0:
             break  # the shared request budget is spent; another round would only no-op
         view = render_attack_state(state)
+        if priors:
+            view = f"{view}\n{priors}"
         tried = render_subgoals(subgoal_log)
         goal = pick_subgoal(planner, rules, obs_text, view, tried, instruction)
         before = len(sink)  # verify judges only the requests this attempt adds
@@ -1938,6 +2085,9 @@ def react_memory(
         # rebuild from what landed + what was claimed, keeping the discovered surface in view
         state = build_attack_state(sink, claimed, disc_routes, disc_params)
     findings = dedupe_findings(claimed) + attack_findings(sink)
+    # Carry this run's generic technique wins into the store for the next run (when configured).
+    if kb_path:
+        save_kb(kb_path, merge_kb(kb, distill_insights(sink, claimed)))
     return findings, sink
 
 

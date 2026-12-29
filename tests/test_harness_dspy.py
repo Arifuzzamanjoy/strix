@@ -1116,6 +1116,108 @@ def test_runner_react_adds_the_fuzz_tool_only_when_enabled(monkeypatch: pytest.M
     assert "fuzz" in captured[-1]
 
 
+def test_runner_distill_insights_maps_landed_requests_and_findings_to_generic_techniques() -> None:
+    runner = _load_runner()
+    sink = [
+        {
+            "method": "POST",
+            "path": "/rest/user/login",
+            "status": 200,
+            "form": {"username": "' OR 1=1--"},
+        },
+        {"method": "GET", "path": "/ftp/../etc/passwd", "status": 200},
+        {"method": "GET", "path": "/public", "status": 404},  # 4xx: the target refused, no attempt
+    ]
+    claimed = [{"title": "SQL Injection in login", "evidence": "dumped the users table"}]
+    insights = runner.distill_insights(sink, claimed)
+    by_tech = {item["technique"]: item for item in insights}
+    assert by_tech["sqli"] == {"technique": "sqli", "wins": 1, "attempts": 1}  # attempted and won
+    assert by_tech["path-traversal"] == {"technique": "path-traversal", "wins": 0, "attempts": 1}
+    assert len(insights) == 2  # the 404 contributed nothing, and no target path is stored
+
+
+def test_runner_merge_kb_sums_tallies_and_caps() -> None:
+    runner = _load_runner()
+    existing = [
+        {"technique": "sqli", "wins": 2, "attempts": 3},
+        {"technique": "xss", "wins": 0, "attempts": 1},
+    ]
+    new = [
+        {"technique": "sqli", "wins": 1, "attempts": 1},
+        {"technique": "auth", "wins": 1, "attempts": 1},
+    ]
+    by_tech = {item["technique"]: item for item in runner.merge_kb(existing, new)}
+    assert by_tech["sqli"] == {"technique": "sqli", "wins": 3, "attempts": 4}  # tallies summed
+    assert by_tech["xss"]["attempts"] == 1 and by_tech["auth"]["wins"] == 1
+    big = [{"technique": f"t{n}", "wins": 0, "attempts": 1} for n in range(runner.KB_CAP + 5)]
+    assert len(runner.merge_kb(big, [])) == runner.KB_CAP  # the store is bounded
+
+
+def test_runner_render_kb_priors_ranks_by_win_rate() -> None:
+    runner = _load_runner()
+    insights = [
+        {"technique": "xss", "wins": 0, "attempts": 4},
+        {"technique": "sqli", "wins": 3, "attempts": 4},
+        {"technique": "auth", "wins": 2, "attempts": 2},
+    ]
+    priors = runner.render_kb_priors(insights)
+    assert priors.startswith("techniques that have paid off") and "leads, not answers" in priors
+    assert priors.index("auth (2/2)") < priors.index("sqli (3/4)") < priors.index("xss (0/4)")
+    assert runner.render_kb_priors([]) == ""  # empty store: no hint, so the prompt is unchanged
+
+
+def test_runner_kb_load_save_roundtrip_and_tolerates_corruption(tmp_path: Path) -> None:
+    runner = _load_runner()
+    path = str(tmp_path / "kb.json")
+    assert runner.load_kb(path) == []  # a missing file is an empty store, not an error
+    runner.save_kb(path, [{"technique": "sqli", "wins": 1, "attempts": 2}])
+    assert runner.load_kb(path) == [{"technique": "sqli", "wins": 1, "attempts": 2}]
+    (tmp_path / "kb.json").write_text("not json", encoding="utf-8")
+    assert runner.load_kb(path) == []  # a corrupt store is tolerated, not a crash
+    (tmp_path / "bad.json").write_text('{"not": "a list"}', encoding="utf-8")
+    assert runner.load_kb(str(tmp_path / "bad.json")) == []  # the wrong shape is an empty store too
+
+
+def test_runner_react_memory_threads_kb_priors_and_persists_wins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = _load_runner()
+    monkeypatch.setattr(runner, "configure_lm", lambda *_a, **_k: None)
+    monkeypatch.setattr(runner, "browser_available", lambda: False)
+    resp = SimpleNamespace(status_code=200, text="ok", headers={})
+    monkeypatch.setattr(runner.requests, "Session", lambda: _FakeSession(get_resp=resp))
+    planner_states: list[str] = []
+    agent_states: list[str] = []
+    monkeypatch.setitem(sys.modules, "dspy", _fake_dspy_for_memory(planner_states, agent_states))
+    kb_file = tmp_path / "kb.json"
+    kb_file.write_text(
+        json.dumps([{"technique": "sqli", "wins": 1, "attempts": 2}]), encoding="utf-8"
+    )
+    monkeypatch.setenv("DSPY_KB", str(kb_file))
+    runner.react_memory("m", "http://lm", "rules", "http://t", "active", [], "go", budget=4)
+    assert any("paid off in past runs" in state for state in planner_states)  # priors reach planner
+    saved = json.loads(kb_file.read_text(encoding="utf-8"))
+    sqli = next(item for item in saved if item["technique"] == "sqli")
+    assert sqli == {"technique": "sqli", "wins": 2, "attempts": 3}  # this run's win is folded in
+
+
+def test_runner_react_memory_without_a_kb_leaves_the_prompt_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = _load_runner()
+    monkeypatch.setattr(runner, "configure_lm", lambda *_a, **_k: None)
+    monkeypatch.setattr(runner, "browser_available", lambda: False)
+    resp = SimpleNamespace(status_code=200, text="ok", headers={})
+    monkeypatch.setattr(runner.requests, "Session", lambda: _FakeSession(get_resp=resp))
+    planner_states: list[str] = []
+    monkeypatch.setitem(sys.modules, "dspy", _fake_dspy_for_memory(planner_states, []))
+    monkeypatch.delenv("DSPY_KB", raising=False)
+    runner.react_memory("m", "http://lm", "rules", "http://t", "active", [], "go", budget=4)
+    assert all(
+        "paid off" not in state for state in planner_states
+    )  # off by default: no priors line
+
+
 def test_runner_callback_tool_confirms_an_out_of_band_hit() -> None:
     # End to end against a real collaborator: mint a url, phone home to it, confirm the hit. This
     # is the one proof a blind bug ever gets, so the tool records it into the sink for verify.
@@ -1181,6 +1283,14 @@ def test_adapter_forwards_the_callback_base(monkeypatch: pytest.MonkeyPatch) -> 
     assert dspy_agent.DspyAgent()._callback == "http://collab.test:8600"
     monkeypatch.delenv("DSPY_CALLBACK_BASE", raising=False)
     assert dspy_agent.DspyAgent()._callback == ""
+
+
+def test_adapter_forwards_the_kb_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Set only for a run that wants cross-run memory; empty otherwise, so parity is unchanged.
+    monkeypatch.setenv("DSPY_KB_PATH", "/out/kb.json")
+    assert dspy_agent.DspyAgent()._kb == "/out/kb.json"
+    monkeypatch.delenv("DSPY_KB_PATH", raising=False)
+    assert dspy_agent.DspyAgent()._kb == ""
 
 
 def test_runner_catalog_off_scores_the_model_alone(

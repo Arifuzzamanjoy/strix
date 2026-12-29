@@ -77,6 +77,10 @@ class DspyAgent(Framework):
         # harness/callback.py). When empty the agent builds no callback tool, so an ordinary run
         # and the 40-request parity are unchanged; this only adds a capability. See DSPY_OOB.md.
         self._callback = os.environ.get("DSPY_CALLBACK_BASE", "")
+        # Path to the cross-run technique store inside the container, set only when a run wants
+        # memory carried between runs (see DSPY_KB.md). Empty means the agent keeps no cross-run
+        # store, so an ordinary run and the recorded grids are unchanged; this only adds a prior.
+        self._kb = os.environ.get("DSPY_KB_PATH", "")
         self._container: Any = None
         self._run_dir: Path | None = None
         # What confinement the container actually ran under, recorded so a result says so
@@ -119,6 +123,10 @@ class DspyAgent(Framework):
         # confirms blind bugs out-of-band; absent, the capability is simply off.
         if self._callback:
             env["CALLBACK_BASE"] = self._callback
+        # Forwarded only when a cross-run store is configured; absent, the memory loop resets each
+        # run as before and the prompt is unchanged.
+        if self._kb:
+            env["DSPY_KB"] = self._kb
         # Confinement comes from harness.hardening, not from this adapter: every capability
         # dropped, no-new-privileges, a read-only root, and non-root inside. ``/out`` is an
         # anonymous volume because the findings are copied out after the agent exits and a
