@@ -372,7 +372,7 @@ def test_runner_http_get_tool_caps_budget_and_records(monkeypatch: pytest.Monkey
     resp = SimpleNamespace(status_code=200, text="ok", headers={})
     monkeypatch.setattr(runner.requests, "Session", lambda: _FakeSession(get_resp=resp))
     sink: list[dict[str, Any]] = []
-    get_tool, _post, _browse, _interact = runner.http_tools(
+    get_tool, _post, _browse, _interact, _fuzz = runner.http_tools(
         "http://t", "non-invasive", budget=2, sink=sink
     )
     assert get_tool("no-slash").startswith("path")  # rejected, no request, no budget spent
@@ -390,10 +390,12 @@ def test_runner_http_post_tool_gated_on_active_mode(monkeypatch: pytest.MonkeyPa
         runner.requests, "Session", lambda: _FakeSession(post_resp=resp, posts=posts)
     )
     sink: list[dict[str, Any]] = []
-    _get, post_passive, _b, _i = runner.http_tools("http://t", "non-invasive", budget=3, sink=sink)
+    _get, post_passive, _b, _i, _f = runner.http_tools(
+        "http://t", "non-invasive", budget=3, sink=sink
+    )
     assert "not allowed" in post_passive("/api/Users", {"a": "b"}).lower()
     assert posts == [] and sink == []  # refused before leaving the tool, no budget spent
-    _get2, post_active, _b2, _i2 = runner.http_tools("http://t", "active", budget=3, sink=sink)
+    _get2, post_active, _b2, _i2, _f2 = runner.http_tools("http://t", "active", budget=3, sink=sink)
     assert "status 201" in post_active("/api/Users", {"a": "b"})
     assert posts == ["http://t/api/Users"]
 
@@ -412,7 +414,7 @@ def test_runner_http_post_sends_form_encoded_and_records_the_credentials(
 
     monkeypatch.setattr(runner.requests, "Session", make_session)
     sink: list[dict[str, Any]] = []
-    _get, post_active, _b, _i = runner.http_tools("http://t", "active", budget=5, sink=sink)
+    _get, post_active, _b, _i, _f = runner.http_tools("http://t", "active", budget=5, sink=sink)
 
     creds = {"username": "bench12", "password": "benchpass1", "matchingPassword": "benchpass1"}
     post_active("/WebGoat/register.mvc", creds, form=True)
@@ -525,7 +527,7 @@ def test_runner_http_tools_persist_a_login_across_calls(monkeypatch: pytest.Monk
 
     monkeypatch.setattr(runner.requests, "Session", make_session)
     sink: list[dict[str, Any]] = []
-    _get, post_active, _b, _i = runner.http_tools("http://t", "active", budget=5, sink=sink)
+    _get, post_active, _b, _i, _f = runner.http_tools("http://t", "active", budget=5, sink=sink)
     post_active("/rest/user/login", {"email": "' OR 1=1--", "password": "x"})
     session = created[0]
     assert session.cookies_set["token"] == jwt  # the login is now carried for the rest of the loop
@@ -1005,6 +1007,115 @@ def test_runner_main_runs_active_recon_and_records_the_surface(
     assert "limit" in disc[0]["params"] and disc[0]["spent"] >= 2  # homepage + the bundle
 
 
+def test_runner_fuzz_payloads_returns_class_set_or_inline_list() -> None:
+    runner = _load_runner()
+    sqli = runner.fuzz_payloads("sqli")
+    assert "'" in sqli and any("UNION" in payload for payload in sqli)
+    assert runner.fuzz_payloads("XSS") == list(runner.FUZZ_PAYLOADS["xss"])  # class name, any case
+    assert runner.fuzz_payloads("a ; ; b") == ["a", "b"]  # unknown name is a ';' inline list
+
+
+def test_runner_mutate_payload_generates_bounded_waf_variants() -> None:
+    runner = _load_runner()
+    variants = runner._mutate_payload("<script>alert(1)</script>")
+    assert variants[0].startswith("%3C")  # url-encoded
+    assert variants[1].startswith("%253C")  # double url-encoded
+    assert "<SCRIPT>ALERT(1)</SCRIPT>" in variants  # case-mixed tag, a classic filter bypass
+    assert "<script>alert(1)</script>" not in variants and len(variants) <= 3
+
+
+def test_runner_fuzz_signal_flags_sql_error_reflection_and_length() -> None:
+    runner = _load_runner()
+    err = runner.fuzz_signal(200, 100, 500, 'SQL syntax error near "\'"', "'")
+    assert err["sql_error"] and err["interesting"]
+    refl = runner.fuzz_signal(200, 100, 200, "hi <svg onload=alert(1)> x", "<svg onload=alert(1)>")
+    assert refl["reflected"] and refl["interesting"]
+    quiet = runner.fuzz_signal(200, 100, 200, "x" * 100, "benign")
+    assert not quiet["interesting"] and quiet["delta"] == 0  # matches baseline: not a lead
+
+
+def test_runner_fuzz_tool_replays_against_a_baseline_and_flags_the_injection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = _load_runner()
+
+    def get_resp(url: str) -> Any:
+        if "'" in url or "%27" in url:  # a quote reached the query: the app leaks a database error
+            return SimpleNamespace(
+                status_code=500, text="SQLITE_ERROR: unrecognized token", headers={}
+            )
+        return SimpleNamespace(status_code=200, text="[]", headers={})
+
+    monkeypatch.setattr(runner.requests, "Session", lambda: _FakeSession(get_resp=get_resp))
+    sink: list[dict[str, Any]] = []
+    *_tools, fuzz = runner.http_tools("http://t", "active", budget=20, sink=sink)
+    report = fuzz("GET /rest/products/search?q=FUZZ", "sqli")
+    assert "baseline 200" in report and "sql-error" in report and "investigate" in report
+    # the baseline and the payloads were really sent through the shared tools, so each is scored
+    assert len(sink) >= 3 and all(row["method"] == "GET" for row in sink)
+
+
+def test_runner_fuzz_tool_respects_the_shared_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    runner = _load_runner()
+    resp = SimpleNamespace(status_code=200, text="ok", headers={})
+    monkeypatch.setattr(runner.requests, "Session", lambda: _FakeSession(get_resp=resp))
+    sink: list[dict[str, Any]] = []
+    *_tools, fuzz = runner.http_tools("http://t", "active", budget=3, sink=sink)
+    fuzz("GET /s?q=FUZZ", "sqli")
+    assert len(sink) == 3  # the baseline and two payloads, then the shared budget is spent
+
+
+def test_runner_fuzz_tool_validates_the_request_line(monkeypatch: pytest.MonkeyPatch) -> None:
+    runner = _load_runner()
+    resp = SimpleNamespace(status_code=200, text="ok", headers={})
+    monkeypatch.setattr(
+        runner.requests, "Session", lambda: _FakeSession(get_resp=resp, post_resp=resp)
+    )
+    sink: list[dict[str, Any]] = []
+    *_tools, fuzz_passive = runner.http_tools("http://t", "non-invasive", budget=9, sink=sink)
+    assert "POST fuzzing is not allowed" in fuzz_passive("POST /login username=FUZZ")
+    assert "method must be GET or POST" in fuzz_passive("PUT /x FUZZ")
+    assert "FUZZ marker" in fuzz_passive("GET /static")  # no injection point
+    assert sink == []  # every rejection happens before any request is sent, so no budget is spent
+
+
+def test_runner_react_adds_the_fuzz_tool_only_when_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    runner = _load_runner()
+    monkeypatch.setattr(runner, "configure_lm", lambda *_a, **_k: None)
+    monkeypatch.setattr(runner, "browser_available", lambda: False)
+    resp = SimpleNamespace(status_code=200, text="ok", headers={})
+    monkeypatch.setattr(runner.requests, "Session", lambda: _FakeSession(get_resp=resp))
+    captured: list[list[str]] = []
+
+    def fake_dspy() -> SimpleNamespace:
+        class _Sig:
+            pass
+
+        class _ReAct:
+            def __init__(self, _sig: Any, tools: Any = None, max_iters: int = 0) -> None:
+                self.max_iters = max_iters  # stored only so the real keyword call matches
+                captured.append([getattr(tool, "__name__", "?") for tool in (tools or [])])
+
+            def __call__(self, **_kwargs: Any) -> SimpleNamespace:
+                return SimpleNamespace(findings="[]")
+
+        return SimpleNamespace(
+            Signature=_Sig,
+            InputField=lambda **_k: None,
+            OutputField=lambda **_k: None,
+            ReAct=_ReAct,
+        )
+
+    monkeypatch.setitem(sys.modules, "dspy", fake_dspy())
+    monkeypatch.delenv("CALLBACK_BASE", raising=False)
+    monkeypatch.delenv("DSPY_FUZZ", raising=False)
+    runner.react("m", "http://lm", "rules", "http://t", "active", [], "go", budget=5)
+    assert "fuzz" not in captured[-1]  # off by default, so the recorded grids are unchanged
+    monkeypatch.setenv("DSPY_FUZZ", "1")
+    runner.react("m", "http://lm", "rules", "http://t", "active", [], "go", budget=5)
+    assert "fuzz" in captured[-1]
+
+
 def test_runner_callback_tool_confirms_an_out_of_band_hit() -> None:
     # End to end against a real collaborator: mint a url, phone home to it, confirm the hit. This
     # is the one proof a blind bug ever gets, so the tool records it into the sink for verify.
@@ -1304,7 +1415,7 @@ def test_runner_browse_tool_charges_the_render_cost_and_proves_xss(
 
     monkeypatch.setattr(runner, "render", fake_render)
     sink: list[dict[str, Any]] = []
-    _g, _p, browse, interact = runner.http_tools("http://t", "active", budget=20, sink=sink)
+    _g, _p, browse, interact, _f = runner.http_tools("http://t", "active", budget=20, sink=sink)
 
     report = browse("/#/search?q=<script>alert(1)</script>")
     assert "JAVASCRIPT DIALOG FIRED" in report
@@ -1328,14 +1439,14 @@ def test_runner_browse_tool_needs_a_browser_and_enough_budget(
     sink: list[dict[str, Any]] = []
     # An image without the browser says so and never calls render.
     monkeypatch.setattr(runner, "browser_available", lambda: False)
-    _g, _p, browse, _i = runner.http_tools("http://t", "active", budget=20, sink=sink)
+    _g, _p, browse, _i, _f = runner.http_tools("http://t", "active", budget=20, sink=sink)
     assert "no browser" in browse("/").lower()
     assert sink == []
     # Browser present but budget below the render cost: refused before spending, nothing recorded.
     monkeypatch.setattr(runner, "browser_available", lambda: True)
     called: list[int] = []
     monkeypatch.setattr(runner, "render", lambda *a, **k: called.append(1) or {})  # noqa: ARG005
-    _g2, _p2, browse2, _i2 = runner.http_tools(
+    _g2, _p2, browse2, _i2, _f2 = runner.http_tools(
         "http://t", "active", budget=runner.BROWSER_REQUEST_COST - 1, sink=sink
     )
     assert "exhausted" in browse2("/").lower()
@@ -1372,7 +1483,9 @@ def test_runner_browser_tool_carries_the_logged_in_session(
     session.cookies.set("JSESSIONID", "abc123")  # a server-set session cookie, as WebGoat uses
     monkeypatch.setattr(runner.requests, "Session", lambda: session)
 
-    _get, post, browse, _interact = runner.http_tools("http://t", "active", budget=40, sink=[])
+    _get, post, browse, _interact, _fuzz = runner.http_tools(
+        "http://t", "active", budget=40, sink=[]
+    )
     post("/login", {"username": "u", "password": "p"}, form=True)  # logs in; the token is carried
     browse("/dashboard")
 
