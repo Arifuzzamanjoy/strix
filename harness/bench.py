@@ -278,7 +278,7 @@ def settled_key_spend(key: str, *, timeout: float = SETTLE_TIMEOUT) -> float | N
     """The key's usage once OpenRouter's meter stops moving, or the last reading on timeout.
 
     The meter lags the calls that produced it by longer than a short run takes, so reading it
-    the moment the grid ends under-reports the total — a cheap cell (one small model call) can
+    the moment the grid ends under-reports the total - a cheap cell (one small model call) can
     even read as $0.0000 while the money was really spent. Polling until two consecutive
     readings agree lets the last run's cost land before it is recorded, so the reported total
     matches the key and a reproduced run reports the same number. Bounded, so a meter that
@@ -577,7 +577,7 @@ def render_results(cfg: BenchConfig, rows: list[dict[str, Any]], spent: float) -
     lines = [
         f"# Benchmark results, {datetime.now(UTC):%Y-%m-%d %H:%M UTC}",
         "",
-        f"Target: `{cfg.target}` · scope: `{cfg.scope}` · budget cap: ${cfg.budget_usd:.2f} "
+        f"Target: `{cfg.target}` - scope: `{cfg.scope}` - budget cap: ${cfg.budget_usd:.2f} "
         f"(stop at ${cfg.stop_at:.2f}, ${cfg.margin_usd:.2f} margin for meter lag)",
         "",
         header,
@@ -687,6 +687,19 @@ def open_run_dir(cfg: BenchConfig, stamp: str) -> tuple[Path, Path]:
     return out_dir, rows_path
 
 
+def dry_run_exit(failures: int, cells: int) -> int:
+    """The exit status of a dry run: non-zero when any cell failed its checks.
+
+    A dry run that reports every cell as failed and still exits 0 is worse than no check at all,
+    because a pre-flight built on that status reports ready for a grid that cannot run.
+    """
+    if failures:
+        say(f"dry-run FAILED: {failures} of {cells} cells did not pass their checks")
+        return 1
+    say("dry-run complete; no runs were executed")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="harness.bench", description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
@@ -716,6 +729,7 @@ def main(argv: list[str] | None = None) -> int:
     target = lab_for(cfg) if (live and cfg.fresh_target) else None
     rows: list[dict[str, Any]] = []
     spent = 0.0
+    dry_run_failures = 0
     for cell in grid:
         budget: float | None = None
         if live and baseline is not None:
@@ -735,6 +749,7 @@ def main(argv: list[str] | None = None) -> int:
         rc = run_cell(cfg, cell, dry_run=args.dry_run, max_budget=budget)
         if args.dry_run:
             say(f"    dry-run rc={rc}")
+            dry_run_failures += 1 if rc else 0
             continue
         run_dir = newest_run(cell.framework, started)
         row = {
@@ -761,8 +776,7 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if args.dry_run:
-        say("dry-run complete; no runs were executed")
-        return 0
+        return dry_run_exit(dry_run_failures, len(grid))
     if live and baseline is not None and (final := settled_key_spend(key)) is not None:
         spent = final - baseline
     if spent <= 0:  # usage API unavailable: fall back to the per-run measured costs

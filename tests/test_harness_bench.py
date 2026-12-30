@@ -610,3 +610,15 @@ def test_runs_column_says_when_the_means_are_over_fewer_runs() -> None:
 def test_runs_column_is_a_plain_count_when_every_run_scored() -> None:
     group = [{"framework": "dspy", "model": "m", "proven": 10, "leads": 8}]
     assert bench.summary_table(bench.aggregate(group))[0]["Runs"] == "1"
+
+
+def test_dry_run_exit_is_loud_when_a_cell_failed() -> None:
+    """A dry run whose cells failed must not exit 0.
+
+    It used to: every cell could report rc=1 -- Docker unreachable, the agent image missing --
+    and the command still exited 0, so a pre-flight that trusted the status reported ready for a
+    grid that could not run.
+    """
+    assert bench.dry_run_exit(0, 4) == 0
+    assert bench.dry_run_exit(1, 4) == 1
+    assert bench.dry_run_exit(4, 4) == 1

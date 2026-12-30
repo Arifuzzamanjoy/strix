@@ -1,4 +1,4 @@
-.PHONY: help install dev-install format lint format-check lint-check type-check security check-all clean pre-commit setup-dev dev viewer wheel tui-build tui-test tui-lint bench bench-dry tune tune-dry tune-mock juice-shop dspy-image
+.PHONY: bootstrap preflight help install dev-install format lint format-check lint-check type-check security check-all clean pre-commit setup-dev dev viewer wheel tui-build tui-test tui-lint bench bench-dry tune tune-dry tune-mock juice-shop dspy-image
 
 TUI_BINARY := build/sidecar/strix-tui$(if $(filter Windows_NT,$(OS)),.exe)
 
@@ -17,6 +17,10 @@ help:
 	@echo "  security      - Run security checks with bandit"
 	@echo "  check-all     - Run all code quality checks"
 	@echo ""
+	@echo "Benchmark:"
+	@echo "  bootstrap     - pinned deps, images by digest, agent image, then pre-flight"
+	@echo "  preflight     - check everything a reproducible run needs (spends nothing)"
+	@echo ""
 	@echo "Development:"
 	@echo "  pre-commit    - Run pre-commit hooks on all files"
 	@echo "  viewer        - Rebuild the local-viewer SPA (commit the output)"
@@ -27,6 +31,12 @@ help:
 	@echo "  tui-lint      - Vet and format-check the Bubble Tea TUI"
 
 BENCH_CONFIG ?= bench.json
+
+bootstrap:
+	bash scripts/bootstrap.sh $(BENCH_CONFIG)
+
+preflight:
+	bash scripts/preflight.sh $(BENCH_CONFIG)
 
 juice-shop:
 	bash scripts/juice-shop.sh
@@ -61,18 +71,18 @@ dev-install:
 
 setup-dev: dev-install
 	uv run pre-commit install
-	@echo "✅ Development environment setup complete!"
+	@echo "OK: Development environment setup complete!"
 	@echo "Run 'make check-all' to verify everything works correctly."
 
 format:
-	@echo "🎨 Formatting code with ruff..."
+	@echo "-> Formatting code with ruff..."
 	uv run ruff format .
-	@echo "✅ Code formatting complete!"
+	@echo "OK: Code formatting complete!"
 
 lint:
-	@echo "🔍 Linting code with ruff..."
+	@echo "-> Linting code with ruff..."
 	uv run ruff check . --fix
-	@echo "✅ Linting complete!"
+	@echo "OK: Linting complete!"
 
 format-check:
 	uv run ruff format --check .
@@ -81,43 +91,43 @@ lint-check:
 	uv run ruff check .
 
 type-check:
-	@echo "🔍 Type checking with mypy..."
+	@echo "-> Type checking with mypy..."
 	uv run mypy strix/
-	@echo "🔍 Type checking with pyright..."
+	@echo "-> Type checking with pyright..."
 	uv run pyright strix/
-	@echo "✅ Type checking complete!"
+	@echo "OK: Type checking complete!"
 
 security:
-	@echo "🔒 Running security checks with bandit..."
+	@echo "-> Running security checks with bandit..."
 	uv run bandit -r strix/ -c pyproject.toml
-	@echo "✅ Security checks complete!"
+	@echo "OK: Security checks complete!"
 
 check-all: format-check lint-check type-check security
-	@echo "✅ All code quality checks passed!"
+	@echo "OK: All code quality checks passed!"
 
 pre-commit:
-	@echo "🔧 Running pre-commit hooks..."
+	@echo "-> Running pre-commit hooks..."
 	uv run pre-commit run --all-files
-	@echo "✅ Pre-commit hooks complete!"
+	@echo "OK: Pre-commit hooks complete!"
 
 clean:
-	@echo "🧹 Cleaning up cache files..."
+	@echo "-> Cleaning up cache files..."
 	find . -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
 	find . -type d -name ".mypy_cache" -exec rm -rf {} + 2>/dev/null || true
 	find . -type d -name ".ruff_cache" -exec rm -rf {} + 2>/dev/null || true
 	find . -name "*.pyc" -delete 2>/dev/null || true
-	@echo "✅ Cleanup complete!"
+	@echo "OK: Cleanup complete!"
 
 viewer:
-	@echo "🖥️  Building the local-viewer SPA..."
+	@echo "-> Building the local-viewer SPA..."
 	cd strix/interface/viewer/frontend && npm ci && npm run build
-	@echo "✅ Viewer built to strix/interface/viewer/static/ (commit the changes)."
+	@echo "OK: Viewer built to strix/interface/viewer/static/ (commit the changes)."
 
 wheel:
 	uv build --wheel
 
 dev: format lint type-check
-	@echo "✅ Development cycle complete!"
+	@echo "OK: Development cycle complete!"
 
 tui-build:
 	mkdir -p build/sidecar

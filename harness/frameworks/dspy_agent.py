@@ -33,10 +33,12 @@ if TYPE_CHECKING:
 
 IMAGE = "strix-dspy-agent"
 CONTAINER_PREFIX = "dspy-agent-"
+# The per-run name given to the ``/out`` volume; see the note where the container is created.
+OUT_VOLUME_PREFIX = "dspy-out-"
 OUT_FILE = "/out/findings.json"
 SAVED = "dspy-findings.json"
 # The image's non-root user, and the browser's writable scratch. Chromium insists on a writable
-# home and profile directory, so with a read-only root those are the one tmpfs it gets — small
+# home and profile directory, so with a read-only root those are the one tmpfs it gets - small
 # on purpose, and gone when the container exits.
 AGENT_USER = "agent"
 BROWSER_SCRATCH = "/home/agent"
@@ -59,6 +61,28 @@ COLLAB_PORT = 8600
 # three stages. A fixed 40 used to be imposed here on top of the scope, which silently turned a
 # scope of 300 requests into 40 for this framework alone and made its score partly a reading of
 # that ceiling rather than of the agent. The gateway's own cap still bounds the run either way.
+
+
+def name_bare_volumes(client: Any, guard: dict[str, Any], run_id: str) -> None:
+    """Give any anonymous volume in ``guard`` a name tied to this run.
+
+    Docker Desktop refuses docker-py's bare-path anonymous volume, which it reads as a bind with
+    no source (mount denied: the source path "/out" doesn't contains colon), so every run dies in
+    container creation. A volume named for the run is the same thing with a name: the same mount
+    point, the same confinement, and the same lifetime, because the fence removes it by label
+    along with the rest of the run's resources. A plain Linux daemon takes this form too, so it
+    is not Docker-Desktop-only behaviour, and ``hardening.describe`` is unchanged either way.
+    """
+    bare = [path for path in guard.get("volumes", []) if ":" not in path]
+    if not bare:
+        return
+    volumes = getattr(client, "volumes", None)
+    if volumes is None:
+        return  # a client with no volume API (a test double): keep the anonymous form
+    volume = volumes.create(name=f"{OUT_VOLUME_PREFIX}{run_id}", labels={LABEL: run_id})
+    guard["volumes"] = [
+        f"{volume.name}:{path}" if path in bare else path for path in guard["volumes"]
+    ]
 
 
 class DspyAgent(Framework):
@@ -181,6 +205,13 @@ class DspyAgent(Framework):
             kb_dir.mkdir(parents=True, exist_ok=True)
             kb_dir.chmod(0o777)  # the non-root agent uid, not the host owner, must write this dir
             guard.setdefault("volumes", []).append(f"{kb_dir}:{KB_MOUNT}:rw")
+        # Docker Desktop refuses docker-py's bare-path anonymous volume, which it sees as a bind
+        # with no source (mount denied: the source path "/out" doesn't contains colon), so
+        # every run dies in container creation. A volume named for the run is the same thing with
+        # a name: the same mount point, the same confinement, and the same lifetime, because the
+        # fence removes it by label with the rest of the run's resources. A plain Linux daemon
+        # takes this form too, so it is not Docker-Desktop-only behaviour.
+        name_bare_volumes(run.fence.client, guard, run.run_id)
         self._hardening = hardening.describe(guard)
         # Stand the collaborator up before the agent, so the agent can poll it from its first step.
         if self._callback:
@@ -278,7 +309,7 @@ def _stale_image(image: Any) -> list[str]:
     container. An image built without the label (a plain `docker build`) cannot be checked, and
     is allowed rather than blocking a run on a missing label.
 
-    The hash covers both agent sources — ``runner.py`` and the browser driver ``browse.py`` —
+    The hash covers both agent sources - ``runner.py`` and the browser driver ``browse.py`` -
     so a change to either (and the browser is half the agent now) is caught, matching the
     ``cat runner.py browse.py | sha256sum`` the build records.
     """
@@ -296,7 +327,7 @@ def _stale_image(image: Any) -> list[str]:
         return []
     return [
         f"image {IMAGE} was built from a different runner.py "
-        f"({recorded[:12]} in the image, {actual[:12]} on disk) — run `make dspy-image`"
+        f"({recorded[:12]} in the image, {actual[:12]} on disk) - run `make dspy-image`"
     ]
 
 
@@ -348,7 +379,7 @@ def _catalog_note(catalog: Any) -> str:
 def _browser_note(browser: Any) -> str:
     """Say whether the headless browser ran, so a comparison is not read across two capabilities.
 
-    An image built before the browser existed still runs, and its findings are still valid — but
+    An image built before the browser existed still runs, and its findings are still valid - but
     it saw only the HTML the server sent, not the DOM scripts build. A result that does not say
     which of the two it was invites exactly the wrong comparison.
     """

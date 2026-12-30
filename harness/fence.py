@@ -271,4 +271,11 @@ def remove_resources(client: Any, run_id: str | None = None) -> list[str]:
         with contextlib.suppress(errors.NotFound):
             network.remove()
             removed.append(network.name)
+    # Volumes the run asked for by name. An anonymous volume goes with its container above
+    # (remove(v=True)); a named one does not, so it is removed here by the same label, and a run
+    # leaves nothing behind either way.
+    for volume in client.volumes.list(filters={"label": label}):
+        with contextlib.suppress(errors.NotFound, errors.APIError):
+            volume.remove(force=True)
+            removed.append(volume.name)
     return removed
