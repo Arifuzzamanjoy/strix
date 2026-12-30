@@ -20,17 +20,28 @@ git checkout harden/reproducible-benchmark   # has this guide and the configs be
 cp example.env .env            # then set LLM_API_KEY to your own key
 make bootstrap BENCH_CONFIG=bench-val-memory.json   # pinned deps, images by digest, agent image, pre-flight
 
-cp bench.example.json bench.json
-cp scope-bench.example.json scope-bench.json
-make bench
+# design arm: plan-act-verify, no cross-run memory   (20 runs, about $0.12)
+DSPY_REASON=memory \
+  uv run --no-sync python -m harness.bench --config bench-val-memory.json
+
+# plain arm: flat ReAct, active recon off            (20 runs, about $0.07)
+DSPY_REASON=react DSPY_RECON=0 \
+  uv run --no-sync python -m harness.bench --config bench-val-plain.json
 ```
 
-`make bootstrap` spends nothing and is safe to re-run; `make preflight` re-checks later.
-Results land in the config's `out` directory, with one row per run in `rows.jsonl`.
+Those two are the comparison below, and everything they need is in this clone. Add `--dry-run`
+to either to check the setup without spending anything. `make bootstrap` spends nothing and is
+safe to re-run; `make preflight` re-checks later. Results land in the config's `out` directory,
+one row per run in `rows.jsonl`.
 
 On Docker Desktop (including WSL2), read the "Docker Desktop and WSL2" section of
 BENCHMARK.md first: the target must be published on loopback, not the bridge gateway.
 Three settings, no code change.
+
+`make bench` is a different, optional benchmark: it runs `bench.example.json`, which compares
+Cairn and Strix on port 3001. Nothing above fetches Cairn, so build its image first by the
+recipe in BENCHMARK.md section 4, and apply the Docker Desktop settings to `scope-bench.json`
+and `bench.json` too.
 
 ## What the pre-flight checks
 
@@ -42,21 +53,8 @@ non-zero naming the problem.
 
 ## Reproducing the design-vs-plain comparison
 
-`make bench` uses `bench.example.json`, which runs Cairn and Strix. It does not reproduce the
-two DSPy arms behind the crafted-exploit figures (2.90 vs 1.20). Those two need their own
-configs, and the arm is chosen by environment variables, not by the config:
-
-```bash
-# design arm: plan-act-verify, no cross-run memory          (20 runs, about $0.12)
-DSPY_REASON=memory \
-  uv run --no-sync python -m harness.bench --config bench-val-memory.json
-
-# plain arm: flat ReAct, active recon off                   (20 runs, about $0.07)
-DSPY_REASON=react DSPY_RECON=0 \
-  uv run --no-sync python -m harness.bench --config bench-val-plain.json
-```
-
-Add `--dry-run` to either to check the setup without spending anything.
+The two commands under "Run it" are the two arms behind the crafted-exploit figures
+(2.90 vs 1.20). The arm is chosen by the environment variables, not by the config.
 
 Both configs pin the same model, `max_requests` 40, catalog off, a fresh target per run, and
 `scope-val-juice.json` (40 requests, `mode` non-invasive, `memory` 1536m, port 3011). Do not
@@ -76,8 +74,9 @@ arm, not this comparison.
 ### Expected result
 
 The recorded results come from commit `e050c6b` on this branch, 20 runs per arm, DeepSeek
-flash, catalog off, Juice Shop v17.1.0. Later commits on the branch add only this guide and
-the config files above; no harness, agent or lockfile code differs from `e050c6b`.
+flash, catalog off, Juice Shop v17.1.0. Later commits on the branch change documentation and
+config only: no harness, agent, container or lockfile code differs from `e050c6b`, so the code
+that produced these numbers is the code you just checked out.
 
 | arm | proven mean | SD | range | crafted exploits | SD | range | $/run | $ total |
 |---|---|---|---|---|---|---|---|---|
@@ -101,8 +100,11 @@ arm's mean and spread, and the direction and rough size of the gap between arms.
 
 Two figures should match closely, not approximately:
 
-- The **confinement string** recorded with every result:
+- The **confinement string** recorded with every result. For the two arms above, which use
+  `scope-val-juice.json`:
   `caps dropped=ALL added=none no-new-privileges=True read-only-root=True user=agent mem=1536m pids=512`
+  The `mem=` figure is the scope's, so `make bench` prints `mem=2g` from
+  `scope-bench.example.json`. Compare each grid against its own scope.
 - The **solvable ceiling** the reset prints: `91 of 107 challenges solvable here`. Juice Shop
   ships 107 and disables 16 in a container.
 
@@ -117,9 +119,13 @@ caches off, and the per-run request budget.
 
 ## When it fails
 
-A run that cannot produce a clean result is retried a bounded number of times, then reported
-`UNFILLED`. Exit codes: `0` success, `1` error, `2` usage or scope problem.
-`uv run --no-sync python -m harness cleanup` clears leftovers.
+A cell that fails is **not** retried. Its row is written with the non-zero `rc` it exited with
+and whatever the run directory yielded, and the grid moves on to the next cell, so a failed
+cell costs you a row rather than the grid. Check `rc` in `rows.jsonl` before reading a mean.
+
+Exit codes: `0` the grid ran; `1` a `--dry-run` in which at least one cell failed its checks;
+`2` the scope's hour cap cannot fit the grid. `uv run --no-sync python -m harness cleanup`
+clears leftovers.
 
 If something will not reproduce, send `RESULTS.md`, `rows.jsonl`, the confinement string and the
 pre-flight output.

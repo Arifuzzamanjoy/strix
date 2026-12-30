@@ -81,9 +81,10 @@ Counting proven flaws the same way is not the same as finding them the same way.
 agent carries a hand-written catalog of Juice Shop attacks that are known to land, sent before
 the model is asked anything, so with `dspy_catalog` on its proven count is a fixed floor for
 this one target rather than a measure of the model or the framework. Set `"dspy_catalog": false`
-to score the model's own attack choices. **No Strix run has been scored for proven flaws yet**:
-Strix has been run behind the fence with its cost and coverage recorded, but never in a scored
-grid.
+to score the model's own attack choices. Strix has been scored once, in a small separate grid
+on another machine (5 runs, 2026-12-28): proven mean 2.6, crafted exploits 0.80. It is too
+small to compare against the other numbers here, and its raw rows are not in this repo; every
+other Strix figure is cost and coverage only.
 
 A single run is noisy, so raise `repeats` and read the spread, not one number. The full
 scoring rules, and what the comparison does and does not control for, are in

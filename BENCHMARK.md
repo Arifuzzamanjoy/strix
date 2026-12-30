@@ -54,7 +54,7 @@ refuses the run rather than scoring whatever else answers there (see §7).
 git clone https://github.com/Arifuzzamanjoy/strix.git
 cd strix
 # The default branch has an earlier harness without the DSPy agent, so check this branch out:
-git checkout bench/dspy-attacker-memory
+git checkout harden/reproducible-benchmark
 uv sync                       # install Python deps
 ```
 
@@ -313,11 +313,12 @@ What it does **not** control for, and so what the table is not:
   down a row, not across the table.
 
 **What has actually been measured here.** The published numbers in this repo cover `dspy` and
-`cairn` on `deepseek-v4.1-flash` against Juice Shop. **No Strix run has ever been scored for
-proven flaws.** Strix has been run behind this fence and its cost, request counts and run
-outcomes recorded, but always before the challenge-record scoring existed or outside a scored
-grid, so its Proven column has never been filled. Treat any Strix figure as cost and coverage
-only until a scored grid has been run.
+`cairn` on `deepseek-v4.1-flash` against Juice Shop. Strix has been scored once, in a small
+separate grid on another machine (`bench-step3-strix.json`, 5 runs, `deepseek-v4.1-flash`,
+Juice Shop, 40-request cap, 2026-12-28): proven mean 2.6, range 1-4, crafted exploits 0.80, at
+about $0.24 a run. Five runs is too few to read a spread from, it was not run alongside the
+other frameworks, and its raw rows are not in this repo, so **do not place it next to the
+design-vs-plain numbers**. Treat every other Strix figure here as cost and coverage only.
 
 Resetting a fresh target per cell also means the `make juice-shop` container is recreated by
 the benchmark, so you don't need to restart it between runs.
@@ -332,7 +333,9 @@ registration attacks) are counted the same way. They are not found the same way:
 a list of answers for this target, written by hand, and a framework with no such list has to
 find the equivalent requests itself. The catalog is deterministic, so the proven count does not
 depend on the model: a mock run (no model call, no spend) already proves the whole catalog, and
-in the 20-repeat cell measured here the model added nothing to it. Run with
+in the 20-repeat cell measured here the model added nothing to it. That cell was catalog-on and
+ran an older agent; with the catalog off the model does move the count, which is what the
+design-vs-plain comparison in [`REPRODUCING.md`](REPRODUCING.md) measures. Run with
 `"dspy_catalog": false` to measure the model instead. The full attack
 suite needs an **active** scope: the state-changing `POST` attacks are skipped under a
 non-invasive scope, which the gateway would refuse anyway (use `scope-bench-active.example.json`).
