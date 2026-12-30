@@ -74,9 +74,14 @@ arm, not this comparison.
 ### Expected result
 
 The recorded results come from commit `e050c6b` on this branch, 20 runs per arm, DeepSeek
-flash, catalog off, Juice Shop v17.1.0. Later commits on the branch change documentation and
-config only: no harness, agent, container or lockfile code differs from `e050c6b`, so the code
-that produced these numbers is the code you just checked out.
+flash, catalog off, Juice Shop v17.1.0. The branch has moved on since: later commits change
+documentation and config, and one changes `harness/` to fix four reporting and accounting bugs
+(the side-by-side comparison dropped findings that carried no severity; `--dry-run` cleared an
+earlier grid's `rows.jsonl`; a cell that never ran was scored as 0 proven; and the report now
+carries each finding's evidence). The **agent** source and its image are untouched, and none of
+those four changes can move these numbers: every recorded run exited `rc=0` and `finished`, so
+none was a cell that never ran, and the rest alter only what the report shows. Re-running the
+two arms at the branch tip should reproduce the table below.
 
 | arm | proven mean | SD | range | crafted exploits | SD | range | $/run | $ total |
 |---|---|---|---|---|---|---|---|---|

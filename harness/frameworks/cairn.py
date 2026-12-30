@@ -273,6 +273,13 @@ class Cairn(Framework):
             note += f" Its full write-up was copied to {SAVED_DIR}/."
         return Outcome(
             summary={"technical_analysis": analysis} if analysis else {},
+            # Each fact is also a finding, so Cairn appears in the side-by-side comparison. It
+            # rates no severity, so these carry none and the comparison shows them as not rated;
+            # inventing one here would put a number on Cairn's work that Cairn never gave.
+            # ``leads`` is unchanged: the benchmark table counts it its own way.
+            findings=[
+                {"title": fact["description"] or fact["id"], "id": fact["id"]} for fact in facts
+            ],
             note=note,
             leads=count_leads(facts),
         )

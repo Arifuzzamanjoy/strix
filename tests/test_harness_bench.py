@@ -622,3 +622,95 @@ def test_dry_run_exit_is_loud_when_a_cell_failed() -> None:
     assert bench.dry_run_exit(0, 4) == 0
     assert bench.dry_run_exit(1, 4) == 1
     assert bench.dry_run_exit(4, 4) == 1
+
+
+def test_dry_run_leaves_an_earlier_grids_rows_alone(tmp_path: Path) -> None:
+    """A --dry-run must create, change and delete nothing in the config's out directory.
+
+    open_run_dir cleared rows.jsonl before main() had decided whether to run anything, so
+    checking a config with --dry-run threw away the rows of the last real grid that wrote
+    there -- and the guide tells people to use --dry-run to check their setup.
+    """
+    out = tmp_path / "out"
+    out.mkdir()
+    rows = out / "rows.jsonl"
+    rows.write_text('{"tag": "earlier run"}\n', encoding="utf-8")
+    cfg = bench.load_config(write_config(tmp_path, out=str(out)))
+
+    bench.open_run_dir(cfg, "stamp", dry_run=True)
+    assert rows.read_text(encoding="utf-8") == '{"tag": "earlier run"}\n'
+
+    # a real run still starts the detail record fresh, which is the documented behaviour
+    bench.open_run_dir(cfg, "stamp")
+    assert not rows.exists()
+
+
+def test_dry_run_does_not_create_the_out_directory(tmp_path: Path) -> None:
+    """Checking a config should not leave a directory behind either."""
+    out = tmp_path / "never-made"
+    cfg = bench.load_config(write_config(tmp_path, out=str(out)))
+    bench.open_run_dir(cfg, "stamp", dry_run=True)
+    assert not out.exists()
+
+
+def test_a_run_that_produced_no_result_is_not_scored_as_zero() -> None:
+    """A refused run leaves no run directory, so it has no proven count -- not a count of 0.
+
+    record_proven used to be called for it anyway, writing proven 0 and pulling the cell's mean
+    down with a run that never happened, although aggregate() says such runs are left out.
+    """
+    board = SimpleNamespace(solved=list)
+    scored: dict[str, Any] = {}
+    bench.record_proven(board, [], scored)
+    assert scored["proven"] == 0  # a run that did happen and found nothing
+
+    # aggregate() counts only the rows that carry a figure
+    rows = [
+        {"framework": "dspy", "model": "m", "proven": 3},
+        {"framework": "dspy", "model": "m"},  # refused: no result, so no proven key
+    ]
+    (cell,) = bench.aggregate(rows)
+    assert cell["runs"] == 2
+    assert cell["proven_mean"] == pytest.approx(3.0)
+
+
+def test_a_refused_cell_writes_no_proven_figure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End to end: a cell that exits non-zero and leaves no run directory is left unscored."""
+    from harness.lab import Challenge  # noqa: PLC0415  (local to this test's doubles)
+
+    (tmp_path / "scope-bench.json").write_text(
+        json.dumps({"max_budget_usd": 0.15}), encoding="utf-8"
+    )
+    out_dir = tmp_path / "out"
+    cfg_path = write_config(
+        tmp_path,
+        frameworks=["strix"],
+        models=["openrouter/a"],
+        fresh_target=True,
+        out=str(out_dir),
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(bench, "RUNS_DIR", tmp_path / "runs")
+    monkeypatch.setattr(bench, "model_settings", lambda: ("openrouter/a", "key", None))
+    monkeypatch.setattr(bench, "key_spent", lambda _key: 0.0)
+    monkeypatch.setattr(bench, "newest_run", lambda *_a, **_k: None)
+    monkeypatch.setattr(bench, "run_cell", lambda *_a, **_k: 1)  # refused
+
+    class FakeShop:
+        def __init__(self, **_: object) -> None:
+            pass
+
+        def reset(self) -> list[Challenge]:
+            return []
+
+        def solved(self) -> list[Challenge]:  # the target would report one solved
+            return [Challenge("confidentialDocumentChallenge", "Confidential Document")]
+
+    monkeypatch.setattr(bench, "JuiceShop", FakeShop)
+    assert bench.main(["--config", str(cfg_path)]) == 0
+
+    (row,) = [json.loads(line) for line in (out_dir / "rows.jsonl").read_text().splitlines()]
+    assert row["rc"] == 1
+    assert "proven" not in row  # it used to be 0, and dragged the mean down

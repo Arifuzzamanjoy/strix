@@ -125,7 +125,12 @@ def from_strix(findings: list[dict[str, Any]], run: dict[str, Any]) -> list[Evid
 
 
 def from_summary(summary: dict[str, str], run: dict[str, Any], stamp: str) -> list[Evidence]:
-    """The framework's narrative sections, kept as interpretation."""
+    """The framework's narrative sections, kept as interpretation.
+
+    These are prose about the run as a whole, not findings, so they carry ``narrative`` in
+    ``refs``. The comparison used to keep them out of its findings table by dropping every
+    record with no severity, which dropped the frameworks' real findings along with them.
+    """
     return [
         Evidence(
             source=run["framework"],
@@ -137,6 +142,7 @@ def from_summary(summary: dict[str, str], run: dict[str, Any], stamp: str) -> li
             framework=run["framework"],
             model=run["model"],
             run_id=run["run_id"],
+            refs={"narrative": key},
         )
         for key, text in summary.items()
     ]
@@ -161,18 +167,44 @@ def for_run(run_dir: Path) -> list[Evidence]:
     if result["framework"] == "strix":
         records += from_strix(result["findings"], result)
     else:
-        records += [
-            Evidence(
-                source=result["framework"],
-                kind="interpretation",
-                title=str(item.get("title", "finding")),
-                command="",
-                raw_output=json.dumps(item),
-                timestamp=result["started"],
-                framework=result["framework"],
-                model=result["model"],
-                run_id=result["run_id"],
-            )
-            for item in result["findings"]
-        ]
+        records += from_items(result["findings"], result)
     return records + from_summary(result["summary"], result, result["started"])
+
+
+def from_items(findings: list[dict[str, Any]], run: dict[str, Any]) -> list[Evidence]:
+    """Findings from any framework that is not Strix, keeping what the item already says.
+
+    The severity and the account of what was done were previously thrown away: the whole item
+    was dumped into ``raw_output`` and the record was built with no severity at all. The
+    comparison then dropped every one of these findings, so only Strix ever appeared in the
+    side-by-side table while the other frameworks read "not reported".
+    """
+    records = []
+    for item in findings:
+        shown = ("title", "severity", "evidence", "technical_analysis", "description", "poc")
+        records.append(
+            Evidence(
+                source=run["framework"],
+                kind="interpretation",
+                title=str(item.get("title") or "Untitled finding"),
+                command=str(item.get("poc") or ""),
+                # No json.dumps fallback: a framework that gives no account of a finding (Cairn
+                # carries only a title and an id) had its whole item printed as the "account" in
+                # the report, so a client read raw JSON instead of a sentence. The title already
+                # carries Cairn's description, and every other key is kept in refs and the JSON.
+                raw_output=str(
+                    item.get("evidence")
+                    or item.get("technical_analysis")
+                    or item.get("description")
+                    or ""
+                ),
+                timestamp=iso(item.get("timestamp")) or str(run.get("started", "")),
+                framework=run["framework"],
+                model=run["model"],
+                run_id=run["run_id"],
+                endpoint=str(item.get("endpoint") or ""),
+                severity=str(item.get("severity") or ""),
+                refs={k: v for k, v in item.items() if k not in shown and v not in (None, "", [])},
+            )
+        )
+    return records

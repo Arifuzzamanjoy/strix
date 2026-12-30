@@ -1,3 +1,4 @@
+import itertools
 import json
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -266,3 +267,394 @@ def test_blocked_and_failed_requests_are_recorded() -> None:
     log = [{**entry, "event": name, "reason": f"{name} here"} for name in ("blocked", "failed")]
     records = evidence.from_gateway(log, run)
     assert [record.raw_output for record in records] == ["blocked here", "failed here"]
+
+
+def dspy_run(folder: Path, run_id: str, findings: list, framework: str = "dspy") -> Path:
+    """A finished run of a framework that is not Strix."""
+    folder.mkdir()
+    result = {
+        "run_id": run_id,
+        "framework": framework,
+        "model": "openrouter/deepseek/flash",
+        "ended": "finished",
+        "started": "2026-12-20T20:40:00+00:00",
+        "minutes": 2.0,
+        "cost_usd": 0.01,
+        "requests": {"forwarded": 1, "blocked": 1, "failed": 0},
+        "summary": {"technical_analysis": "Prose about the run as a whole."},
+        "findings": findings,
+    }
+    (folder / "result.json").write_text(json.dumps(result))
+    (folder / "requests.jsonl").write_text("".join(json.dumps(x) + "\n" for x in gateway_log()))
+    return folder
+
+
+def test_non_strix_findings_keep_their_severity_and_account() -> None:
+    """A DSPy finding rates itself; that rating used to be thrown away.
+
+    for_run built these records with no severity and dumped the whole item into raw_output, so
+    the comparison dropped every one of them and the DSPy column always read "not reported".
+    """
+    item = {
+        "title": "SQL Injection in /rest/products/search",
+        "severity": "critical",
+        "evidence": "GET /rest/products/search?q=test' returned HTTP 500.",
+    }
+    (record,) = evidence.from_items([item], RUN)
+    assert record.severity == "critical"
+    assert record.raw_output.startswith("GET /rest/products/search")
+    assert record.kind == "interpretation"
+
+
+def test_findings_without_a_severity_still_reach_the_table(tmp_path: Path) -> None:
+    """Cairn rates nothing, so its findings carry no severity -- they must not vanish.
+
+    group_findings skipped every record with no severity, which took the unrated findings of
+    whole frameworks with it. They now appear as "not rated"; only a run that did not report a
+    finding reads "not reported".
+    """
+    unrated = dspy_run(tmp_path / "u", "u", [{"title": "Directory listing on /ftp"}], "cairn")
+    runs = [compare.load_run(unrated)]
+    view = compare.build(runs, None)
+    titles = [row["title"] for row in view["findings"]]
+    assert "Directory listing on /ftp" in titles
+    row = next(r for r in view["findings"] if r["title"] == "Directory listing on /ftp")
+    assert row["cells"]["u"].startswith("not rated")
+    # the narrative section is prose about the run, not a finding
+    assert "technical analysis" not in titles
+
+
+def test_report_shows_the_evidence_and_the_requests_behind_a_finding(tmp_path: Path) -> None:
+    """The report used to show only a severity and "request seen"."""
+    item = {
+        "title": "SQL injection in search",
+        "severity": "critical",
+        "evidence": "GET /rest/products/search?q=1 returned HTTP 500 with a SQLITE_ERROR.",
+        "poc": "curl 'http://t/rest/products/search?q=1'",
+    }
+    runs = [compare.load_run(dspy_run(tmp_path / "d", "d", [item]))]
+    view = compare.build(runs, None)
+    (row,) = [r for r in view["findings"] if r["title"] == "SQL injection in search"]
+    (detail,) = row["evidence"]["d"]
+    assert detail["severity"] == "critical"
+    assert "SQLITE_ERROR" in detail["account"]
+    assert detail["command"].startswith("curl")
+    assert any("/rest/products/search" in r for r in detail["requests"])
+
+    text = compare.markdown(view)
+    assert "Evidence behind each finding" in text
+    assert "SQLITE_ERROR" in text
+    assert "Requests seen (observed)" in text
+
+
+def test_evidence_text_cannot_break_the_markdown_table() -> None:
+    """Evidence comes from the target and the model, so it may hold a pipe or a newline."""
+    assert compare._cell("a | b") == "a \\| b"
+    assert compare._cell("two\nlines") == "two lines"
+
+
+def test_evidence_in_the_pdf_survives_markup_characters(tmp_path: Path) -> None:
+    """A '<' in model or target text must not be read as the PDF library's own markup."""
+    item = {
+        "title": "Reflected <script> in search",
+        "severity": "high",
+        "evidence": "payload <script>alert(1)</script> & a stray ampersand came back",
+    }
+    runs = [compare.load_run(dspy_run(tmp_path / "x", "x", [item]))]
+    paths = compare.write(compare.build(runs, None), tmp_path / "out")
+    pdf_text = "".join(page.extract_text() for page in PdfReader(paths[2]).pages)
+    assert "Evidence behind each finding" in pdf_text
+    assert "script" in pdf_text and "&amp;" not in pdf_text
+
+
+@pytest.mark.parametrize(
+    ("account", "path", "expected"),
+    [
+        ("Enumerated /api/Products0 and /api/Products1 freely.", "/api", False),
+        ("Enumerated /api/Products0 freely.", "/api/Products0", True),
+        ("GET /rest/products/search?q=1 returned 500", "/rest/products/search", True),
+        ("the listing at /ftp/ is open", "/ftp", True),
+        ("the listing at /ftp.", "/ftp", True),
+        ("fetched /package.json", "/package", False),
+        ("fetched /package.json", "/package.json", True),
+        ("hit /api, then stopped", "/api", True),
+        # nothing to the left of the match was checked, so /rest/api counted as /api
+        ("Weak thing at /rest/api", "/api", False),
+        ("Weak thing at /rest/api and at /api", "/api", True),
+        ("curl http://host:3000/api", "/api", True),
+        ("curl http://host:3000/rest/api", "/api", False),
+        ("GET /api?limit=1 returned 200", "/api", True),
+        # a run of path characters stops at ":", so only an address with a port worked
+        ("https://example.com/api returned 200", "/api", True),
+        ("http://host/api returned 200", "/api", True),
+        ("http://host/rest/api returned 200", "/api", False),
+        ("https://example.com/api/Products0", "/api", False),
+        ("https://example.com/api", "/example.com/api", False),
+    ],
+)
+def test_only_whole_paths_count_as_evidence(account: str, path: str, expected: bool) -> None:
+    """A substring test put a logged GET /api under a finding about /api/Products0.
+
+    That is evidence for a different request, printed in a client's report as if it supported
+    the claim.
+    """
+    assert compare.mentions_path(account, path) is expected
+
+
+def test_the_same_issue_from_two_frameworks_shares_one_row(tmp_path: Path) -> None:
+    """Strix and DSPy name the same SQL injection differently, and used to get a row each."""
+    strix = make_run(
+        tmp_path / "s",
+        "s",
+        "openrouter/a",
+        [
+            {
+                **FINDING,
+                "title": "SQL injection in product search",
+                "endpoint": "/rest/products/search",
+            }
+        ],
+    )
+    dspy = dspy_run(
+        tmp_path / "d",
+        "d",
+        [
+            {
+                "title": "SQL Injection in /rest/products/search (q parameter)",
+                "severity": "critical",
+                "evidence": "GET /rest/products/search?q=test' returned HTTP 500.",
+            }
+        ],
+    )
+    view = compare.build([compare.load_run(strix), compare.load_run(dspy)], None)
+    (row,) = view["findings"]
+    assert row["cells"]["s"].startswith("high")
+    assert row["cells"]["d"].startswith("critical")
+
+
+@pytest.mark.parametrize(
+    ("title", "severity"),
+    [
+        ("Cross-site scripting in /rest/products/search", "high"),  # other class, same path
+        ("SQL Injection in /rest/user/login", "high"),  # same class, other path
+    ],
+)
+def test_different_issues_are_never_merged(tmp_path: Path, title: str, severity: str) -> None:
+    """A wrong merge in a client's report is worse than a missed one."""
+    strix = make_run(
+        tmp_path / "s",
+        "s",
+        "openrouter/a",
+        [
+            {
+                **FINDING,
+                "title": "SQL injection in product search",
+                "endpoint": "/rest/products/search",
+            }
+        ],
+    )
+    other = dspy_run(tmp_path / "d", "d", [{"title": title, "severity": severity}])
+    view = compare.build([compare.load_run(strix), compare.load_run(other)], None)
+    assert len(view["findings"]) == 2
+
+
+def test_an_unclassifiable_finding_stays_on_its_own_row(tmp_path: Path) -> None:
+    """Nothing this cannot classify is merged on a guess."""
+    a = dspy_run(tmp_path / "a", "a", [{"title": "Odd behaviour on /x", "severity": "low"}])
+    b = dspy_run(tmp_path / "b", "b", [{"title": "Strange response on /x", "severity": "low"}])
+    view = compare.build([compare.load_run(a), compare.load_run(b)], None)
+    assert len(view["findings"]) == 2
+
+
+@pytest.mark.parametrize(
+    ("title", "expected"),
+    [
+        ("Exposed source map on /x", ""),  # "rce" read inside "source"
+        ("No brute force protection on /x", ""),  # and inside "force"
+        ("Unlimited resource use on /x", ""),  # and inside "resource"
+        ("Remote code execution in the upload handler", "command injection"),
+        ("SQLi-based dump of the users table", "sql injection"),
+        ("NoSQL injection on /x", "nosql injection"),
+        ("SQL injection on /x", "sql injection"),
+    ],
+)
+def test_a_class_keyword_is_a_word_not_a_run_of_letters(title: str, expected: str) -> None:
+    """ "rce" was found inside "source", "force" and "resource"."""
+    assert compare.issue_class(title) == expected
+
+
+def test_findings_that_only_share_letters_are_not_merged(tmp_path: Path) -> None:
+    """Two unrelated findings on one page were reported as one command injection."""
+    a = dspy_run(tmp_path / "a", "a", [{"title": "Exposed source map on /x", "severity": "low"}])
+    b = dspy_run(
+        tmp_path / "b", "b", [{"title": "No brute force protection on /x", "severity": "medium"}]
+    )
+    view = compare.build([compare.load_run(a), compare.load_run(b)], None)
+    assert len(view["findings"]) == 2
+
+
+def test_nosql_injection_is_not_sql_injection(tmp_path: Path) -> None:
+    """A NoSQL injection carries a different fix, so it is a finding of its own."""
+    a = dspy_run(
+        tmp_path / "a",
+        "a",
+        [{"title": "NoSQL injection in the search filter of /x", "severity": "high"}],
+    )
+    b = dspy_run(
+        tmp_path / "b",
+        "b",
+        [{"title": "SQL injection in the q parameter of /x", "severity": "high"}],
+    )
+    view = compare.build([compare.load_run(a), compare.load_run(b)], None)
+    assert len(view["findings"]) == 2
+
+
+def test_a_run_reporting_two_of_one_issue_keeps_both(tmp_path: Path) -> None:
+    """The second was dropped: one finding per run per row was all the row could hold."""
+    run_dir = dspy_run(
+        tmp_path / "d",
+        "d",
+        [
+            {"title": "SQL injection in the q parameter of /x", "severity": "critical"},
+            {"title": "Blind SQLi through the sort field of /x", "severity": "high"},
+        ],
+    )
+    view = compare.build([compare.load_run(run_dir)], None)
+    (row,) = view["findings"]
+    assert [detail["severity"] for detail in row["evidence"]["d"]] == ["critical", "high"]
+    assert row["cells"]["d"] == "critical (no matching request); high (no matching request)"
+    text = compare.markdown(view)
+    assert "Blind SQLi through the sort field of /x" in text
+
+
+def test_every_finding_reported_reaches_the_report_exactly_once(tmp_path: Path) -> None:
+    """Findings in against findings out, over several runs with mixed classes and paths."""
+    first = [
+        {"title": "SQL injection in the q parameter of /rest/products/search", "severity": "high"},
+        {"title": "Blind SQLi through the sort field of /rest/products/search", "severity": "low"},
+        {"title": "Cross-site scripting in /rest/products/search", "severity": "medium"},
+        {"title": "Exposed source map on /assets/main.js.map", "severity": "low"},
+    ]
+    second = [
+        {"title": "SQL Injection in /rest/products/search", "severity": "critical"},
+        {"title": "NoSQL injection in the filter of /rest/products/search", "severity": "high"},
+        {"title": "No brute force protection on /rest/user/login", "severity": "medium"},
+    ]
+    runs = [
+        compare.load_run(dspy_run(tmp_path / "a", "a", first)),
+        compare.load_run(dspy_run(tmp_path / "b", "b", second, "cairn")),
+    ]
+    view = compare.build(runs, None)
+    reported = [
+        detail
+        for row in view["findings"]
+        for details in row["evidence"].values()
+        for detail in details
+    ]
+    assert len(reported) == len(first) + len(second)
+    assert sorted(d["title"] for d in reported) == sorted(item["title"] for item in first + second)
+    # Every finding is named in the report, and no finding is named under two rows.
+    text = compare.markdown(view)
+    assert all(item["title"] in text for item in first + second)
+    rows_naming = {
+        detail["title"]: row["title"]
+        for row in view["findings"]
+        for details in row["evidence"].values()
+        for detail in details
+    }
+    assert len(rows_naming) == len(reported)
+    # The three SQL injections on the search path share one row; the other classes do not.
+    sql = next(r for r in view["findings"] if r["title"].startswith("SQL injection in the q"))
+    assert len(sql["evidence"]["a"]) == 2
+    assert len(sql["evidence"]["b"]) == 1
+    assert len(view["findings"]) == 5
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "/rest/products/search",
+        "https://juice.lab/rest/products/search",
+        "http://juice.lab:3000/rest/products/search",
+        "/rest/products/search/",
+        "GET /rest/products/search",
+        "/rest/products/search?q=1",
+    ],
+)
+def test_an_endpoint_is_matched_however_it_is_written(tmp_path: Path, endpoint: str) -> None:
+    """The endpoint field was compared to the gateway's log as a literal string.
+
+    Only a bare path with no query and no trailing slash ever matched, so a finding was
+    reported with no matching request though the request was in the log.
+    """
+    item = {"title": "Weak thing", "severity": "low", "endpoint": endpoint}
+    run_dir = dspy_run(tmp_path / "e", "e", [item])
+    view = compare.build([compare.load_run(run_dir)], None)
+    assert view["findings"][0]["cells"]["e"] == "low (request seen)"
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("SQL injection in /rest/products", "SQL injection in /rest/users"),
+        (
+            "SQL injection in login endpoint /rest/user/login",
+            "SQL injection in search endpoint /rest/user/search",
+        ),
+    ],
+)
+def test_findings_on_different_pages_are_never_merged(
+    tmp_path: Path, first: str, second: str
+) -> None:
+    """Near-identical wording put two pages on one row, under one of the two names."""
+    a = dspy_run(tmp_path / "a", "a", [{"title": first, "severity": "high"}])
+    b = dspy_run(tmp_path / "b", "b", [{"title": second, "severity": "high"}])
+    view = compare.build([compare.load_run(a), compare.load_run(b)], None)
+    assert len(view["findings"]) == 2
+
+
+@pytest.mark.parametrize("order", list(itertools.permutations("abc")))
+def test_a_third_finding_cannot_bridge_two_pages(tmp_path: Path, order: tuple[str, ...]) -> None:
+    """A finding naming both pages used to join them, whatever order the runs came in."""
+    titles = {
+        "a": "SQL injection in /rest/products",
+        "b": "SQL injection in /rest/products and /rest/users",
+        "c": "SQL injection in /rest/users",
+    }
+    runs = [
+        compare.load_run(
+            dspy_run(tmp_path / key, key, [{"title": titles[key], "severity": "high"}])
+        )
+        for key in order
+    ]
+    view = compare.build(runs, None)
+    assert len(view["findings"]) == 2
+
+
+def test_a_very_long_finding_title_does_not_break_the_pdf(tmp_path: Path) -> None:
+    """Cairn turns each fact description into a title and can write a very long one.
+
+    The full title went into a PDF table cell, and reportlab gave up on the whole page
+    ("too large on page"), taking the comparison down with it. The tables clip; the JSON keeps
+    the title in full.
+    """
+    title = ("; ".join(f"fact {i}: the host exposes something notable" for i in range(200)))[:8000]
+    run_dir = dspy_run(tmp_path / "c", "c", [{"title": title, "id": "f1"}], "cairn")
+    view = compare.build([compare.load_run(run_dir)], None)
+    paths = compare.write(view, tmp_path / "out")
+
+    assert json.loads(paths[0].read_text())["findings"][0]["title"] == title
+    assert len(PdfReader(paths[2]).pages) >= 1
+    assert "..." in paths[1].read_text()
+
+
+def test_a_framework_that_gives_no_account_shows_no_raw_json(tmp_path: Path) -> None:
+    """Cairn carries only a title and an id; the whole item used to be printed as the account."""
+    run_dir = dspy_run(
+        tmp_path / "c", "c", [{"title": "Directory listing on /ftp", "id": "fact-3"}], "cairn"
+    )
+    view = compare.build([compare.load_run(run_dir)], None)
+    (detail,) = view["findings"][0]["evidence"]["c"]
+    assert detail["account"] == ""
+    assert "fact-3" not in compare.markdown(view)
+    assert '{"title"' not in compare.markdown(view)

@@ -673,16 +673,23 @@ def persist_row(row: dict[str, Any], rows: list[dict[str, Any]], rows_path: Path
         handle.write(json.dumps(row) + "\n")
 
 
-def open_run_dir(cfg: BenchConfig, stamp: str) -> tuple[Path, Path]:
+def open_run_dir(cfg: BenchConfig, stamp: str, *, dry_run: bool = False) -> tuple[Path, Path]:
     """The directory this grid writes to, and an empty rows.jsonl inside it.
 
     A reused out_dir (an explicit cfg.out) may still hold rows.jsonl from an earlier run.
     RESULTS.md is rebuilt from this run's rows alone, so the detail record starts fresh too;
     otherwise rows.jsonl would mix old and new cells and disagree with RESULTS.md.
+
+    A dry run creates and deletes nothing: it used to clear rows.jsonl before it had decided
+    not to run anything, so checking a config with --dry-run threw away the results of the last
+    real grid that wrote to the same ``out``. Note that a second *real* run still replaces the
+    earlier rows, by the paragraph above; copy a grid's rows elsewhere if you want to keep them.
     """
     out_dir = Path(cfg.out) if cfg.out else RUNS_DIR / f"benchmark-{stamp}"
-    out_dir.mkdir(parents=True, exist_ok=True)
     rows_path = out_dir / "rows.jsonl"
+    if dry_run:
+        return out_dir, rows_path
+    out_dir.mkdir(parents=True, exist_ok=True)
     rows_path.unlink(missing_ok=True)
     return out_dir, rows_path
 
@@ -709,7 +716,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_config(args.config)
     grid = build_grid(cfg)
     stamp = f"{datetime.now(UTC):%Y%m%d-%H%M%S}"
-    out_dir, rows_path = open_run_dir(cfg, stamp)
+    out_dir, rows_path = open_run_dir(cfg, stamp, dry_run=args.dry_run)
 
     if not hour_check(cfg.scope, len(grid)):
         return 2
@@ -768,7 +775,12 @@ def main(argv: list[str] | None = None) -> int:
             "max_hours_per_run": settings["max_hours_per_run"],
             **(parse_run(run_dir) if run_dir else {}),
         }
-        record_proven(target, fresh, row)
+        # Don't score a cell that never ran. A refused cell exits non-zero and leaves no run
+        # directory; counting it as "0 proven" pulled the cell's mean down with a run that never
+        # happened, although aggregate() says such runs are left out. A cell that started keeps
+        # the count it earned, cut short or not, and so does one that exited 0.
+        if rc == 0 or run_dir is not None:
+            record_proven(target, fresh, row)
         persist_row(row, rows, rows_path)
         say(
             f"<<< {cell.tag} rc={rc} spend={row.get('key_spend')} "
