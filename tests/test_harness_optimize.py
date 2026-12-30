@@ -8,17 +8,22 @@ from __future__ import annotations
 import pytest
 
 from harness.optimize import (
+    Candidate,
     Feedback,
     Optimizer,
     ReflectiveOptimizer,
     RunConfig,
     Score,
     TextualOptimizer,
+    choose_best,
     dspy_proposer,
+    holdout_value,
+    lower_bound,
     mean_score,
     offline_proposer,
     optimize,
     pareto_frontier,
+    within_breadth,
 )
 
 
@@ -277,3 +282,220 @@ def test_mean_score_averages_wasted_requests_over_valid_repeats_only() -> None:
     assert mean.attempts == 8.0
     assert mean.wasted == 2.0
     assert mean.proven == 3.5
+
+
+# --- selection: a win has to be bigger than its own noise -------------------------------------
+
+
+def test_lower_bound_ranks_a_steady_candidate_over_a_lucky_one() -> None:
+    """The real case: 3/5/6 won the tuner on the mean and then measured below the base.
+
+    Its three repeats average 4.67, better than a flat 4/4/4, but the spread says the win was
+    never established. The lower bound reverses the order, which is the ranking that held up
+    when the winner was re-measured over twenty runs.
+    """
+    lucky = [Score(proven=3), Score(proven=5), Score(proven=6)]
+    steady = [Score(proven=4), Score(proven=4), Score(proven=4)]
+    assert mean_score(lucky).proven > mean_score(steady).proven
+    assert lower_bound(lucky) < lower_bound(steady)
+    assert lower_bound(steady) == 4.0  # no spread, so nothing is held back
+
+
+def test_lower_bound_falls_back_to_the_mean_without_a_spread() -> None:
+    assert lower_bound([Score(proven=5)]) == 5.0
+    assert lower_bound([]) == float("-inf")
+    # A repeat that measured the fallback is not evidence about the instruction.
+    assert lower_bound([Score(proven=9, valid=False)]) == float("-inf")
+
+
+def test_holdout_value_ranks_on_the_second_half_of_the_repeats() -> None:
+    scores = [Score(proven=9), Score(proven=9), Score(proven=1), Score(proven=3)]
+    assert holdout_value(scores) == 2.0  # the half the optimizer was not shown
+    assert mean_score(scores).proven == 5.5
+
+
+def test_optimize_shows_a_holdout_optimizer_only_the_first_half() -> None:
+    """A held-out split is only a split if the optimizer never sees the runs it is ranked on."""
+    seen: list[float] = []
+
+    class Recording:
+        def propose(self, history: object) -> RunConfig:  # noqa: ARG002
+            return RunConfig("one", "one")
+
+        def update(self, config: RunConfig, score: Score) -> None:  # noqa: ARG002
+            seen.append(score.proven)
+
+    values = iter([8.0, 8.0, 2.0, 2.0])
+    config, score = optimize(
+        Recording(), lambda _c: Score(proven=next(values)), 1, repeats=4, select="holdout"
+    )
+    assert seen == [8.0]  # the mean of the first half only
+    assert config.label == "one"
+    assert score.proven == 5.0  # the reported score is still the whole sample
+
+
+def test_optimize_rejects_an_unknown_selection_rule() -> None:
+    with pytest.raises(ValueError, match="unknown selection rule"):
+        optimize(TextualOptimizer("base", ["a"]), lambda _c: Score(proven=1), 1, select="vibes")
+
+
+def test_choose_best_defers_to_the_optimizer_on_the_mean_rule() -> None:
+    """The default rule must keep the behaviour the loop has always had."""
+    candidates = [
+        Candidate(RunConfig("a", "a"), (Score(proven=1),)),
+        Candidate(RunConfig("b", "b"), (Score(proven=9),)),
+    ]
+    picked = (RunConfig("a", "a"), Score(proven=1))
+    assert choose_best(candidates, select="mean", optimizer_best=picked) == picked
+    # With no optimizer best it is the highest mean.
+    config, _ = choose_best(candidates, select="mean")
+    assert config.label == "b"
+
+
+def test_choose_best_on_the_lower_bound_ignores_the_optimizers_own_ranking() -> None:
+    """The optimizer ranks on its aggregate, which is what this rule exists to correct."""
+    lucky = Candidate(RunConfig("l", "lucky"), (Score(proven=3), Score(proven=5), Score(proven=6)))
+    steady = Candidate(RunConfig("s", "steady"), (Score(proven=4),) * 3)
+    config, score = choose_best(
+        [lucky, steady], select="lower-bound", optimizer_best=(lucky.config, Score(proven=4.67))
+    )
+    assert config.label == "steady"
+    assert score.proven == 4.0
+
+
+# --- the narrowing guard ----------------------------------------------------------------------
+
+
+def test_within_breadth_drops_a_candidate_narrower_than_the_base() -> None:
+    base = Candidate(RunConfig("b", "base"), (Score(proven=3),))
+    narrow = Candidate(RunConfig("n", "narrow"), (Score(proven=5),))
+    coverage = {"base": 4.0, "narrow": 1.0}
+    assert [c.config.label for c in within_breadth([base, narrow], coverage)] == ["base"]
+
+
+def test_within_breadth_keeps_everything_when_nothing_clears_the_floor() -> None:
+    """A floor that excludes every candidate would leave nothing to choose from."""
+    one = Candidate(RunConfig("a", "a"), (Score(proven=1),))
+    two = Candidate(RunConfig("b", "b"), (Score(proven=2),))
+    kept = within_breadth([one, two], {"base": 9.0, "a": 1.0, "b": 2.0})
+    assert [c.config.label for c in kept] == ["a", "b"]
+
+
+def test_within_breadth_is_inert_without_a_base_measurement() -> None:
+    one = Candidate(RunConfig("a", "a"), (Score(proven=1),))
+    assert within_breadth([one], {"a": 1.0}) == [one]
+
+
+def test_the_breadth_floor_refuses_to_crown_a_narrowing_winner() -> None:
+    """The instruction this tuner first settled on narrowed onto one surface and lost a third
+    of the crafted exploits the base instruction found."""
+    base = Candidate(RunConfig("b", "base"), (Score(proven=3),) * 3)
+    narrow = Candidate(RunConfig("n", "narrow"), (Score(proven=5),) * 3)
+    coverage = {"base": 5.0, "narrow": 2.0}
+    config, _ = choose_best([base, narrow], select="lower-bound", coverage=coverage)
+    assert config.label == "base"
+    # Without the floor the narrow candidate wins on score alone.
+    config, _ = choose_best([base, narrow], select="lower-bound")
+    assert config.label == "narrow"
+
+
+def test_reflective_optimizer_reports_coverage_per_candidate() -> None:
+    opt = ReflectiveOptimizer("base")
+    opt.observe(
+        RunConfig("base", "base"),
+        Feedback(score=Score(proven=3), per_instance=(("auth", 2.0), ("files", 1.0))),
+    )
+    opt.observe(
+        RunConfig("narrow", "narrow"),
+        Feedback(score=Score(proven=4), per_instance=(("auth", 3.0), ("files", 0.0))),
+    )
+    assert opt.coverage() == {"base": 2.0, "narrow": 1.0}
+
+
+def test_coverage_discounts_generic_browsing_families() -> None:
+    """A real flaw surface counts fully; ``other-*`` browsing families count a fraction."""
+    opt = ReflectiveOptimizer("base")
+    opt.observe(
+        RunConfig("x", "broad-but-shallow"),
+        Feedback(
+            score=Score(proven=2),
+            per_instance=(("metrics", 1.0), ("other-get", 3.0), ("other-browse", 2.0)),
+        ),
+    )
+    # One recognised family (1.0) plus two generic ones (0.25 each) = 1.5, not a raw 3.0.
+    assert opt.coverage() == {"broad-but-shallow": 1.5}
+
+
+def test_the_floor_keeps_a_candidate_that_trades_browsing_for_a_real_flaw() -> None:
+    """The case this run hit: base padded its breadth with generic page hits.
+
+    Base reached three recognised families and two ``other-*`` browsing ones; a stronger
+    candidate reached four recognised families and no browsing. On a raw family count base
+    (5) out-covers the candidate (4) and the floor would wrongly drop it. Weighted, base is
+    3 + 2*0.25 = 3.5 and the candidate is 4.0, so it clears the floor and its higher score wins.
+    """
+    opt = ReflectiveOptimizer("base")
+    opt.observe(
+        RunConfig("base", "base"),
+        Feedback(
+            score=Score(proven=2),
+            per_instance=(
+                ("ftp-backup", 1.0),
+                ("ftp-listing", 1.0),
+                ("search-injection", 1.0),
+                ("other-get", 2.0),
+                ("other-browse", 1.0),
+            ),
+        ),
+    )
+    opt.observe(
+        RunConfig("prioritize", "prioritize"),
+        Feedback(
+            score=Score(proven=4),
+            per_instance=(
+                ("ftp-backup", 1.0),
+                ("ftp-listing", 1.0),
+                ("search-injection", 1.0),
+                ("metrics", 1.0),
+            ),
+        ),
+    )
+    coverage = opt.coverage()
+    assert coverage == {"base": 3.5, "prioritize": 4.0}
+    base = Candidate(RunConfig("base", "base"), (Score(proven=2),))
+    prioritize = Candidate(RunConfig("prioritize", "prioritize"), (Score(proven=4),))
+    config, _ = choose_best([base, prioritize], select="lower-bound", coverage=coverage)
+    assert config.label == "prioritize"
+
+
+# --- proposals grounded in what was measured ----------------------------------------------------
+
+
+def test_the_proposer_takes_the_best_candidates_proposal_not_the_luckiest_runs() -> None:
+    """One lucky run's proposal became the instruction the tuner settled on."""
+    feedback = [
+        # One run of 9 and two of 1: the best single run in the whole set, the worse candidate.
+        Feedback(score=Score(proven=9), label="lucky", proposed="Narrow to auth", landed=("a",)),
+        Feedback(score=Score(proven=1), label="lucky", proposed="Narrow to auth", landed=("a",)),
+        Feedback(score=Score(proven=1), label="lucky", proposed="Narrow to auth", landed=("a",)),
+        Feedback(
+            score=Score(proven=4), label="broad", proposed="Keep probing widely", landed=("b",)
+        ),
+        Feedback(
+            score=Score(proven=4), label="broad", proposed="Keep probing widely", landed=("b",)
+        ),
+        Feedback(
+            score=Score(proven=4), label="broad", proposed="Keep probing widely", landed=("b",)
+        ),
+    ]
+    config = dspy_proposer("base", feedback, used=[])
+    assert config.instruction == "Keep probing widely"
+
+
+def test_the_proposer_ignores_a_proposal_from_a_run_that_landed_nothing() -> None:
+    """A run the target acted on in no way has no evidence behind its next-strategy guess."""
+    feedback = [
+        Feedback(score=Score(proven=9), label="blind", proposed="Hunch with no evidence"),
+        Feedback(score=Score(proven=2), label="seen", proposed="Grounded next step", landed=("x",)),
+    ]
+    assert dspy_proposer("base", feedback, used=[]).instruction == "Grounded next step"

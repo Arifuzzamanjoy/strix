@@ -48,9 +48,11 @@ from harness.lab import (
     LandedBoard,
     Scoreboard,
     WebGoat,
+    is_page_visit,
     newly_solved,
 )
 from harness.optimize import (
+    SELECTION_RULES,
     Feedback,
     Optimizer,
     ReflectiveOptimizer,
@@ -285,6 +287,11 @@ class Tuner:
     # feedback can be handed to a feedback-driven optimizer.
     catalog: bool = True
     credit: str = "all"
+    # What a trial is scored on. "crafted" counts only challenges a crafted exploit solved, the
+    # same figure the benchmark reports as its headline; "proven" counts every challenge solved,
+    # page visits included. Tuning on the second and reporting the first is how an instruction
+    # that won the tuner by 4.67 against 3 came back at 1.55 crafted against a baseline of 2.90.
+    objective: str = "crafted"
     floor_keys: frozenset[str] = frozenset()
     reason: str = "predict"
     reflect: bool = False
@@ -359,15 +366,21 @@ class Tuner:
         return score
 
     def _credited(self, gained: list[Challenge]) -> int:
-        """How many solved challenges to credit: all of them, or only those past the floor.
+        """How many solved challenges to credit, under this objective and credit rule.
 
-        "beyond-catalog" counts only challenges whose key is not in the measured catalog floor,
-        so the model's own contribution is scored rather than the deterministic catalog that
-        runs every trial regardless of the instruction.
+        With the default objective a challenge the target marks solved merely because a page
+        was fetched does not count: those are the ones any run collects, so including them
+        rewards an instruction for the browsing every candidate does anyway. The two rules are
+        independent -- "beyond-catalog" additionally drops challenges inside the measured
+        catalog floor, so the model's own contribution is scored rather than the deterministic
+        catalog that runs every trial regardless of the instruction.
         """
+        counted = (
+            gained if self.objective == "proven" else [c for c in gained if not is_page_visit(c)]
+        )
         if self.credit != "beyond-catalog":
-            return len(gained)
-        return sum(1 for c in gained if c.key not in self.floor_keys)
+            return len(counted)
+        return sum(1 for c in counted if c.key not in self.floor_keys)
 
     def _observe(self, config: RunConfig, run_dir: Path | None, score: Score) -> None:
         """Hand the run's richer feedback to the optimizer, if it accepts it (duck-typed)."""
@@ -420,15 +433,25 @@ def _by_candidate(trials: list[Trial]) -> list[tuple[str, int, float, float, flo
 
 
 def render_report(
-    base_proven: float, best: tuple[RunConfig, Score], trials: list[Trial], spent: float
+    base_proven: float,
+    best: tuple[RunConfig, Score],
+    trials: list[Trial],
+    spent: float,
+    *,
+    objective: str = "crafted",
+    select: str = "lower-bound",
 ) -> str:
     config, score = best
+    scored = "crafted exploits" if objective == "crafted" else "challenges solved"
     lines = [
         f"# Optimizer run — {datetime.now(UTC):%Y-%m-%d %H:%M UTC}",
         "",
         f"Trials: {len(trials)} · proven before (base): {base_proven:g} · "
         f"proven after (best): {score.proven:g}",
         f"Best instruction: {config.instruction}",
+        "",
+        f"Scored on {scored} per run; winner picked by {select}. Every count below is that "
+        "objective, so it can be read beside the benchmark's own column of the same name.",
         "",
         "| # | Variant | Proven | Unproven | Wasted requests | Cost (USD) |",
         "|--:|---|--:|--:|--:|--:|",
@@ -616,6 +639,8 @@ def tune(args: argparse.Namespace) -> tuple[int, str]:
     if args.dry_run:
         say(f"would run {steps} candidate(s) x {args.repeats} repeat(s) against {args.target}")
         say(
+            f"  objective={args.objective} select={args.select} "
+            f"breadth-floor={'off' if args.no_breadth_floor else 'on'}\n"
             f"  optimizer={args.optimizer} board={args.board} catalog={'on' if catalog else 'off'} "
             f"credit={args.credit} reason={args.reason} reflect={'on' if reflect else 'off'} "
             f"demos={'on' if args.demos else 'off'}"
@@ -663,6 +688,7 @@ def tune(args: argparse.Namespace) -> tuple[int, str]:
         trials=[],
         catalog=catalog,
         credit=args.credit,
+        objective=args.objective,
         floor_keys=floor,
         reason=args.reason,
         reflect=reflect,
@@ -670,7 +696,15 @@ def tune(args: argparse.Namespace) -> tuple[int, str]:
         dead=dead,
         optimizer=optimizer,
     )
-    best = optimize(optimizer, tuner.run_once, steps, repeats=args.repeats)
+    best = optimize(
+        optimizer,
+        tuner.run_once,
+        steps,
+        repeats=args.repeats,
+        select=args.select,
+        breadth_floor=not args.no_breadth_floor,
+        cost_penalty=args.cost_penalty,
+    )
     if args.save_instruction is not None:
         # The learned instruction, to carry to another (held-out) target. Written even for a
         # degraded best so the file always reflects the run, and said so the path is not a guess.
@@ -681,7 +715,14 @@ def tune(args: argparse.Namespace) -> tuple[int, str]:
     spent = tuner.spent_gateway
     if live and baseline is not None and (final := key_spent(key)) is not None:
         say(f"key meter delta: ${max(0.0, final - baseline):.4f} (settles higher; lags)")
-    report = render_report(_base_mean(tuner.trials), best, tuner.trials, spent)
+    report = render_report(
+        _base_mean(tuner.trials),
+        best,
+        tuner.trials,
+        spent,
+        objective=args.objective,
+        select=args.select,
+    )
     return 0, report
 
 
@@ -691,7 +732,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--target", default="http://juice.test:3001")
     parser.add_argument("--model", default="openrouter/openai/gpt-4o-mini")
     parser.add_argument("--steps", type=int, help="candidates to try (default: base + each hint)")
-    parser.add_argument("--repeats", type=int, default=1, help="runs per candidate, ranked by mean")
+    parser.add_argument(
+        "--repeats",
+        type=int,
+        default=6,
+        # Three repeats put a candidate's mean within noise of the base's: the first tuned
+        # instruction won on 3/5/6 against 3/3/3 and then measured below the base over 20 runs.
+        # Six is the smallest count at which the lower-bound rule has a spread worth trusting.
+        help="runs per candidate (default 6); fewer makes the winner a coin toss",
+    )
     parser.add_argument(
         "--optimizer",
         choices=("textual", "reflective"),
@@ -730,6 +779,27 @@ def main(argv: list[str] | None = None) -> int:
         choices=("all", "beyond-catalog"),
         default="all",
         help="beyond-catalog credits only challenges past the measured catalog floor",
+    )
+    parser.add_argument(
+        "--objective",
+        choices=("crafted", "proven"),
+        default="crafted",
+        help="what a trial is scored on: challenges solved by a crafted exploit (default, the "
+        "figure the benchmark reports), or every challenge solved including page visits",
+    )
+    parser.add_argument(
+        "--select",
+        choices=SELECTION_RULES,
+        default="lower-bound",
+        help="how the winner is picked from a candidate's repeats: lower-bound (default, the "
+        "mean less a standard error, so a win must beat its own noise), mean (rank on the mean "
+        "alone), or holdout (learn from the first half of the repeats, rank on the second)",
+    )
+    parser.add_argument(
+        "--no-breadth-floor",
+        action="store_true",
+        help="allow a winner that covers fewer attack families than the base instruction "
+        "(by default a candidate that narrows onto one surface is not crowned)",
     )
     parser.add_argument(
         "--reason",

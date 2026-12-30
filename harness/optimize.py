@@ -16,12 +16,15 @@ feedback, and that spend is budget-counted like any other model call.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
+
+from harness.traces import family_weight
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Sequence
 
     # Produces the next instruction to try, given the base, the feedback so far, and the labels
     # already tried (so it does not repeat one). The reflective optimizer's pluggable seam.
@@ -74,6 +77,10 @@ class Feedback:
     """
 
     score: Score
+    # Which candidate this run was, so several runs of one candidate can be weighed together.
+    # Without it a proposer could only see single runs, and took its next instruction from
+    # whichever lucky run scored highest.
+    label: str = ""
     landed: tuple[str, ...] = ()
     missed: tuple[str, ...] = ()
     proposed: str = ""
@@ -107,6 +114,87 @@ def mean_score(scores: Sequence[Score]) -> Score:
         attempts=sum(s.attempts for s in measured) / n,
         wasted=sum(s.wasted for s in measured) / n,
     )
+
+
+SELECTION_RULES = ("mean", "lower-bound", "holdout")
+
+
+@dataclass(frozen=True)
+class Candidate:
+    """One proposed configuration and the score of each of its repeats, kept unaggregated.
+
+    Selection needs the spread, not just the mean: a candidate whose repeats were 3, 5 and 6
+    beat a steady 3, 3, 3 on the mean and then scored below it over twenty runs. Keeping the
+    repeats lets a rule weigh how sure that win was.
+    """
+
+    config: RunConfig
+    scores: tuple[Score, ...]
+
+    def measured(self) -> tuple[Score, ...]:
+        """The repeats that actually tested the configuration."""
+        return tuple(score for score in self.scores if score.valid)
+
+
+def lower_bound(scores: Sequence[Score], cost_penalty: float = 0.0) -> float:
+    """The mean objective less one standard error: what a candidate is worth at its worst.
+
+    This is the selection rule that stops a within-noise win being crowned. Three repeats of
+    3/5/6 have a mean of 4.67 but a lower bound of 3.79, while a steady 4/4/4 keeps 4.0 and
+    wins -- which is the ranking that held up when the winner was re-measured over 20 runs.
+    A single repeat has no spread to measure, so it is ranked on its mean alone.
+    """
+    values = [score.value(cost_penalty) for score in scores if score.valid]
+    if not values:
+        return float("-inf")
+    mean = sum(values) / len(values)
+    if len(values) < 2:
+        return mean
+    variance = sum((value - mean) ** 2 for value in values) / (len(values) - 1)
+    return float(mean - (variance**0.5) / (len(values) ** 0.5))
+
+
+def holdout_value(scores: Sequence[Score], cost_penalty: float = 0.0) -> float:
+    """The mean of the second half of the repeats: runs the optimizer was not shown.
+
+    Selecting on the same runs the optimizer learned from rewards it for fitting noise. With
+    this rule ``optimize`` hands the optimizer the first half only and ranks on the rest, so a
+    candidate has to repeat its win on runs that had no part in proposing it.
+    """
+    half = len(scores) // 2
+    held = scores[half:] if half else scores
+    values = [score.value(cost_penalty) for score in held if score.valid]
+    return sum(values) / len(values) if values else float("-inf")
+
+
+def rank_value(candidate: Candidate, rule: str, cost_penalty: float = 0.0) -> float:
+    """How a selection rule ranks one candidate."""
+    if rule == "lower-bound":
+        return lower_bound(candidate.scores, cost_penalty)
+    if rule == "holdout":
+        return holdout_value(candidate.scores, cost_penalty)
+    return mean_score(list(candidate.scores)).value(cost_penalty)
+
+
+def within_breadth(
+    candidates: Sequence[Candidate], coverage: Mapping[str, float], base: str = "base"
+) -> list[Candidate]:
+    """Candidates whose weighted breadth is at least the base instruction's.
+
+    A proposal that narrows onto one surface can score well while giving up everything else:
+    the instruction this tuner first settled on told the agent to pivot to authentication and
+    access control, and it lost a third of the crafted exploits the base instruction found.
+    Keeping the base's breadth as a floor refuses that trade. Breadth is weighted, not a raw
+    family count (see ``coverage``): generic ``other-*`` browsing counts for little, so a
+    candidate is not rejected merely for trading a couple of ordinary page hits for a real flaw
+    surface. When no candidate clears the floor the floor is dropped rather than leaving nothing
+    to choose from.
+    """
+    floor = coverage.get(base)
+    if floor is None:
+        return list(candidates)
+    kept = [c for c in candidates if coverage.get(c.config.label, 0.0) >= floor]
+    return kept or list(candidates)
 
 
 @runtime_checkable
@@ -202,16 +290,34 @@ def offline_proposer(base: str, feedback: Sequence[Feedback], used: Sequence[str
     return RunConfig(instruction=base, label="base")
 
 
+def _candidate_means(feedback: Sequence[Feedback]) -> dict[str, float]:
+    """Mean objective per candidate across its runs, for weighing proposals by evidence."""
+    runs: dict[str, list[float]] = {}
+    for item in feedback:
+        runs.setdefault(item.label, []).append(item.score.value())
+    return {label: sum(values) / len(values) for label, values in runs.items()}
+
+
 def dspy_proposer(base: str, feedback: Sequence[Feedback], used: Sequence[str]) -> RunConfig:
     """Prefer the model's own reflected instruction, falling back to the offline proposer.
 
     The agent's reflection stage (DSPy, run through the gateway) writes a next-strategy proposal
-    into each run's feedback. This takes the proposal from the best-scoring run that produced
-    one — GEPA-style reflective evolution — and only composes a hint itself when no run reflected.
+    into each run's feedback. This takes the proposal from the best candidate that produced one
+    -- GEPA-style reflective evolution -- and only composes a hint itself when no run reflected.
+
+    Two things keep the choice grounded in what was measured rather than in one lucky run. A
+    proposal is only considered when something actually landed in that run, because a run where
+    the target acted on nothing has no evidence to reason from; and candidates are compared on
+    the mean across their repeats, not on a single run's score. Taking the single best run's
+    proposal is how a three-run fluke became the instruction this tuner settled on.
     """
-    reflected = [fb for fb in feedback if fb.proposed.strip()]
+    grounded = [fb for fb in feedback if fb.proposed.strip() and fb.landed]
+    reflected = grounded or [fb for fb in feedback if fb.proposed.strip()]
     if reflected:
-        best = max(reflected, key=lambda fb: fb.score.value())
+        means = _candidate_means(feedback)
+        best = max(
+            reflected, key=lambda fb: (means.get(fb.label, fb.score.value()), fb.score.value())
+        )
         label = f"reflect:{_tag(best.proposed)}"
         if label not in set(used):
             return RunConfig(instruction=best.proposed.strip(), label=label)
@@ -281,7 +387,7 @@ class ReflectiveOptimizer:
 
     def observe(self, config: RunConfig, feedback: Feedback) -> None:
         """Record a run's richer feedback, so the proposer can learn from what it missed."""
-        self._feedback.append(feedback)
+        self._feedback.append(replace(feedback, label=feedback.label or config.label))
         if feedback.per_instance:
             per = self._per_instance.setdefault(config.label, {})
             for instance, value in feedback.per_instance:
@@ -290,6 +396,20 @@ class ReflectiveOptimizer:
     def frontier(self) -> set[str]:
         """Candidate labels on the Pareto frontier of the per-instance scores seen so far."""
         return pareto_frontier(self._per_instance)
+
+    def coverage(self) -> dict[str, float]:
+        """The weighted breadth each candidate reached, by label.
+
+        This is the breadth a narrowing guard measures. It comes from the gateway's own record
+        of which requests the target acted on, so it is observed, not claimed. Families are
+        weighted by ``family_weight``: the ``other-*`` catch-all, generic browsing that lands on
+        any page, counts for less than a recognised flaw surface, so breadth cannot be padded
+        with ordinary page hits.
+        """
+        return {
+            label: float(sum(family_weight(fam) for fam, value in per.items() if value > 0))
+            for label, per in self._per_instance.items()
+        }
 
     def best(self) -> tuple[RunConfig, Score] | None:
         """The best (config, score) recorded so far, or ``None`` before any run.
@@ -325,37 +445,93 @@ def _optimizer_best(optimizer: Optimizer) -> tuple[RunConfig, Score] | None:
     return None
 
 
+def _optimizer_coverage(optimizer: Optimizer) -> dict[str, float]:
+    """An optimizer's per-candidate breadth, when it keeps any; empty when it does not."""
+    getter = getattr(optimizer, "coverage", None)
+    if not callable(getter):
+        return {}
+    result = getter()
+    if not isinstance(result, Mapping):
+        return {}
+    return {
+        str(label): float(value)
+        for label, value in result.items()
+        if isinstance(value, (int, float))
+    }
+
+
+def choose_best(
+    candidates: Sequence[Candidate],
+    *,
+    select: str = "mean",
+    cost_penalty: float = 0.0,
+    coverage: Mapping[str, float] | None = None,
+    optimizer_best: tuple[RunConfig, Score] | None = None,
+) -> tuple[RunConfig, Score]:
+    """The winning candidate, by the selection rule and the breadth floor.
+
+    With the default rule and no coverage this is the behaviour the loop has always had: the
+    optimizer's own best when it reports one, otherwise the highest mean. Any other rule, or a
+    breadth floor that rules a candidate out, makes this ranking authoritative instead -- the
+    optimizer ranks on its own aggregate, which is the ranking these rules exist to correct.
+    The score returned is always the mean over every repeat, so a report shows the full sample
+    however the winner was picked.
+    """
+    if not candidates:
+        raise ValueError("no candidates to choose from")
+    pool = within_breadth(candidates, coverage) if coverage else list(candidates)
+    narrowed = len(pool) != len(candidates)
+    if select == "mean" and not narrowed and optimizer_best is not None:
+        return optimizer_best
+    winner = max(pool, key=lambda c: rank_value(c, select, cost_penalty))
+    return winner.config, mean_score(list(winner.scores))
+
+
 def optimize(
     optimizer: Optimizer,
     run_once: Callable[[RunConfig], Score],
     steps: int,
     *,
     repeats: int = 1,
+    select: str = "mean",
+    breadth_floor: bool = False,
+    cost_penalty: float = 0.0,
 ) -> tuple[RunConfig, Score]:
     """Drive ``optimizer`` for ``steps`` candidates and return the best (config, score).
 
     ``run_once`` runs the wrapped framework with a proposed config and returns its shared
     score; the benchmark supplies one that executes a real guarded run, while a test supplies
-    a pure function so the loop costs nothing. Each candidate is run ``repeats`` times and
-    scored by the mean (see ``mean_score``), so a single noisy run cannot pick the winner —
-    the whole reason repeats exist. The winner is the optimizer's own best when it reports one
-    (so a cost penalty is respected), otherwise the highest mean score seen.
+    a pure function so the loop costs nothing. Each candidate is run ``repeats`` times, so a
+    single noisy run cannot pick the winner -- the whole reason repeats exist.
+
+    ``select`` is how the winner is picked from those repeats: ``mean`` (the long-standing
+    behaviour), ``lower-bound`` (mean less a standard error, so a win has to be bigger than its
+    own noise) or ``holdout`` (the optimizer is shown the first half of the repeats and the
+    winner is ranked on the second). ``breadth_floor`` additionally refuses a candidate that
+    covers fewer attack families than the base instruction, where the optimizer records that.
     """
     if steps < 1:
         raise ValueError("steps must be at least 1")
     if repeats < 1:
         raise ValueError("repeats must be at least 1")
+    if select not in SELECTION_RULES:
+        raise ValueError(f"unknown selection rule: {select}")
     history: list[Score] = []
-    best: tuple[RunConfig, Score] | None = None
+    candidates: list[Candidate] = []
     for _ in range(steps):
         config = optimizer.propose(history)
-        score = mean_score([run_once(config) for _ in range(repeats)])
+        scores = [run_once(config) for _ in range(repeats)]
+        # On a held-out split the optimizer learns from the first half only, so the runs it is
+        # ranked on had no hand in proposing it.
+        shown = scores[: len(scores) // 2] if select == "holdout" and len(scores) > 1 else scores
+        score = mean_score(shown)
         optimizer.update(config, score)
         history.append(score)
-        if best is None or score.value() > best[1].value():
-            best = (config, score)
-    chosen = _optimizer_best(optimizer)
-    if chosen is not None:
-        return chosen
-    assert best is not None  # steps >= 1 guarantees one run
-    return best
+        candidates.append(Candidate(config, tuple(scores)))
+    return choose_best(
+        candidates,
+        select=select,
+        cost_penalty=cost_penalty,
+        coverage=_optimizer_coverage(optimizer) if breadth_floor else None,
+        optimizer_best=_optimizer_best(optimizer),
+    )

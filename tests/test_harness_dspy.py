@@ -1889,3 +1889,38 @@ def test_dspy_adapter_confines_the_agent_container() -> None:
     assert guard["volumes"] == ["/out"]
     # The browser's profile must not outlive the run, and must be writable by a non-root user.
     assert guard["tmpfs"][dspy_agent.BROWSER_SCRATCH] == "size=256m,mode=1777"
+
+
+def test_instruction_defaults_to_empty_so_an_ordinary_run_is_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unset DSPY_INSTRUCTION means no instruction: the recorded grids stay byte-identical."""
+    monkeypatch.delenv("DSPY_INSTRUCTION", raising=False)
+    assert dspy_agent.DspyAgent()._instruction == ""
+
+
+def test_explicit_instruction_is_passed_through_verbatim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tuner trial sets its own instruction; it must reach the agent unchanged."""
+    monkeypatch.setenv("DSPY_INSTRUCTION", "probe /metrics only")
+    assert dspy_agent.DspyAgent()._instruction == "probe /metrics only"
+
+
+def test_strong_base_sentinel_expands_to_the_canned_strategy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DSPY_INSTRUCTION=@strong opts in to the reproducibly-winning base strategy."""
+    monkeypatch.setenv("DSPY_INSTRUCTION", dspy_agent.STRONG_BASE)
+    got = dspy_agent.DspyAgent()._instruction
+    assert got == dspy_agent.STRONG_BASE_INSTRUCTION
+    assert got != dspy_agent.STRONG_BASE
+    assert "exposed files, backups, metrics" in got
+
+
+def test_empty_instruction_stays_empty_not_the_strong_base(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An explicit empty string is the no-instruction baseline, never the strong base."""
+    monkeypatch.setenv("DSPY_INSTRUCTION", "")
+    assert dspy_agent.DspyAgent()._instruction == ""

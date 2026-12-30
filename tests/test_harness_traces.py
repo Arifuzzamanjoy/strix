@@ -192,3 +192,16 @@ def test_render_snapshot_states_where_the_dataset_came_from() -> None:
     assert "mined 30 run(s)" in text
     assert "2 signatures (1 train, 1 held out: other-get)" in text
     assert "1 dead payloads scored" in text
+
+
+def test_family_weight_discounts_the_generic_catch_all() -> None:
+    """A recognised flaw family counts fully; the ``other-*`` browsing catch-all counts less."""
+    assert traces.family_weight("metrics") == 1.0
+    assert traces.family_weight("ftp-backup") == 1.0
+    assert traces.family_weight("search-injection") == 1.0
+    assert traces.family_weight("other-get") == traces.GENERIC_FAMILY_WEIGHT
+    assert traces.family_weight("other-post") == traces.GENERIC_FAMILY_WEIGHT
+    # Generic families must not be able to pad breadth: every generic family a run realistically
+    # produces (a handful at most) together weighs less than a single recognised one.
+    assert traces.family_weight("other-get") < traces.family_weight("metrics")
+    assert 3 * traces.family_weight("other-get") < 1.0

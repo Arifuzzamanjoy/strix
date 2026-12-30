@@ -494,3 +494,108 @@ def test_the_juice_flags_default_to_unset(monkeypatch: pytest.MonkeyPatch) -> No
     with pytest.raises(SystemExit):
         tune.main(["--mock"])
     assert seen == {"board": "challenges", "port": None, "bind": None, "host": None}
+
+
+# --- the objective: what a trial is actually scored on -------------------------------------
+
+
+def _scoring_tuner(**kwargs: object) -> tune.Tuner:
+    """A Tuner with only the fields the scoring rules read."""
+    settings: dict[str, object] = {
+        "scope": "s",
+        "target": "t",
+        "model": "m",
+        "mock": True,
+        "lab": JuiceShop(),
+        "stop_at": 0.0,
+        "scope_cap": 0.0,
+        "key": "",
+        "baseline": None,
+        "min_trial_usd": 0.0,
+        "trials": [],
+    }
+    settings.update(kwargs)
+    return tune.Tuner(**settings)  # type: ignore[arg-type]
+
+
+SOLVED = [
+    Challenge("scoreBoardChallenge", "Score Board"),  # solved by visiting a page
+    Challenge("exposedMetricsChallenge", "Exposed Metrics"),  # solved by fetching /metrics
+    Challenge("loginAdminChallenge", "Login Admin"),  # solved by a crafted exploit
+    Challenge("reflectedXssChallenge", "Reflected XSS"),  # solved by a crafted exploit
+]
+
+
+def test_the_default_objective_counts_only_crafted_exploits() -> None:
+    """The tuner ranked on every challenge solved, page visits included.
+
+    Those are the ones any run collects whatever it was told to do, so an instruction was
+    rewarded for the browsing every candidate does anyway. The benchmark's headline column
+    counts crafted exploits, and tuning on one number while reporting the other is how a
+    winner that scored 4.67 in the tuner came back at 1.55 against a baseline of 2.90.
+    """
+    assert _scoring_tuner()._credited(SOLVED) == 2
+    assert _scoring_tuner(objective="proven")._credited(SOLVED) == 4
+
+
+def test_the_objective_and_the_catalog_floor_are_independent() -> None:
+    floor = frozenset({"loginAdminChallenge"})
+    crafted_beyond = _scoring_tuner(credit="beyond-catalog", floor_keys=floor)
+    assert crafted_beyond._credited(SOLVED) == 1  # crafted, less the one inside the floor
+    proven_beyond = _scoring_tuner(objective="proven", credit="beyond-catalog", floor_keys=floor)
+    assert proven_beyond._credited(SOLVED) == 3  # page visits kept, the floor key dropped
+
+
+def test_an_objective_of_crafted_scores_a_page_visit_only_run_at_zero() -> None:
+    """A run that only browsed proved nothing, and must not be ranked as though it had."""
+    visits = [c for c in SOLVED if c.key.startswith(("scoreBoard", "exposedMetrics"))]
+    assert _scoring_tuner()._credited(visits) == 0
+    assert _scoring_tuner(objective="proven")._credited(visits) == 2
+
+
+# --- the selection flags reach the driver ----------------------------------------------------
+
+
+def _driver_kwargs(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> dict[str, object]:
+    """Run main() far enough to capture how it drives the optimizer, running nothing."""
+    seen: dict[str, object] = {}
+
+    def fake_optimize(_opt: object, _run: object, steps: int, **kwargs: object) -> object:
+        seen.update({"steps": steps, **kwargs})
+        raise SystemExit(0)
+
+    monkeypatch.setattr(tune, "optimize", fake_optimize)
+    monkeypatch.setattr(tune, "select_board", lambda *_a, **_k: JuiceShop())
+    monkeypatch.setattr(tune, "key_spent", lambda _k: None)
+    with pytest.raises(SystemExit):
+        tune.main([*argv, "--mock"])
+    return seen
+
+
+def test_the_tuner_defaults_to_six_repeats_and_a_guarded_selection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Three repeats put a candidate's mean inside its own noise; the defaults now refuse that."""
+    seen = _driver_kwargs(monkeypatch, [])
+    assert seen["repeats"] == 6
+    assert seen["select"] == "lower-bound"
+    assert seen["breadth_floor"] is True
+
+
+def test_the_selection_flags_are_passed_through(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = _driver_kwargs(
+        monkeypatch, ["--repeats", "4", "--select", "holdout", "--no-breadth-floor"]
+    )
+    assert seen["repeats"] == 4
+    assert seen["select"] == "holdout"
+    assert seen["breadth_floor"] is False
+
+
+def test_the_report_names_the_objective_it_ranked_on() -> None:
+    """A report that says "proven" without saying which count is read as the other one."""
+    best = (RunConfig("i", "base"), Score(proven=2.0))
+    trials = [tune.Trial("base", 2, 3, 0.001)]
+    report = tune.render_report(1.0, best, trials, 0.001)
+    assert "Scored on crafted exploits per run; winner picked by lower-bound" in report
+    other = tune.render_report(1.0, best, trials, 0.001, objective="proven", select="mean")
+    assert "Scored on challenges solved per run; winner picked by mean" in other

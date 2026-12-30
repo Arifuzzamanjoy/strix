@@ -78,6 +78,22 @@ def family(method: str, path: str) -> str:
     return f"other-{method.lower()}"
 
 
+# The breadth floor (harness.optimize.within_breadth) measures how many attack families a
+# candidate instruction reached, so a proposal cannot win by abandoning surfaces the base
+# instruction covered. Not every family is worth the same there: ``other-*`` is the catch-all
+# ``family`` returns when a request matched no known flaw surface -- generic browsing that lands
+# on any live page. Counting those the same as a recognised flaw family (metrics, an injection
+# point, the ftp backups) lets a handful of ordinary page hits stand in for real coverage. They
+# are not worthless -- a real flaw the taxonomy does not yet name would land here -- so they are
+# discounted rather than ignored: four generic hits weigh less than one recognised family.
+GENERIC_FAMILY_WEIGHT = 0.25
+
+
+def family_weight(name: str) -> float:
+    """How much a family counts toward the breadth floor: recognised flaws fully, browsing less."""
+    return GENERIC_FAMILY_WEIGHT if name.startswith("other-") else 1.0
+
+
 @dataclass(frozen=True)
 class Trace:
     """One logged attack attempt and what the target did with it."""
