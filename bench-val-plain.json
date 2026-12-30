@@ -1,0 +1,16 @@
+{
+  "target": "http://juice.test:3011",
+  "scope": "scope-val-juice.json",
+  "frameworks": ["dspy"],
+  "models": ["openrouter/deepseek/deepseek-v4.1-flash"],
+  "repeats": 20,
+  "dspy_catalog": false,
+  "fresh_target": true,
+  "budget_usd": 0.6,
+  "margin_usd": 0.05,
+  "min_cell_usd": 0.05,
+  "juice_port": 3011,
+  "juice_bind": "127.0.0.1",
+  "juice_host": "127.0.0.1",
+  "out": "pentest_runs/val-plain"
+}

@@ -33,7 +33,7 @@ nano .env                # fill in LLM_API_KEY
 `setup.sh` keeps existing settings and can be run again. `bash setup.sh --check`
 only reports.
 
-## Rented hosts (Vast.ai, RunPod)
+## Rented hosts
 
 No GPU is needed: the model runs at OpenRouter. A small CPU instance is enough.
 
@@ -49,11 +49,6 @@ That usually means a full VM, not a container. Most rented instances are contain
 there Docker is missing, or only a socket from the provider's host is passed in.
 `setup.sh` tries to create an isolated network and stops if it cannot. Do not work
 around that check. Without the fence, nothing keeps the agent off other systems.
-
-- **Vast.ai:** pick an offer that gives a VM or Docker with root access. Clone this repository there and run `bash setup.sh`, then
-  `verify-fence`.
-- **RunPod:** standard pods are containers without Docker, so the fence cannot be
-  built there.
 
 Only trust a host after `verify-fence` reports that the fence holds.
 

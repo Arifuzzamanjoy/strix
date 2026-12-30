@@ -15,10 +15,10 @@
 ```bash
 git clone https://github.com/Arifuzzamanjoy/strix.git
 cd strix
-git checkout <COMMIT>          # the commit the results you are comparing against name
+git checkout harden/reproducible-benchmark   # has this guide and the configs below
 
 cp example.env .env            # then set LLM_API_KEY to your own key
-make bootstrap                 # pinned deps, images by digest, agent image, pre-flight
+make bootstrap BENCH_CONFIG=bench-val-memory.json   # pinned deps, images by digest, agent image, pre-flight
 
 cp bench.example.json bench.json
 cp scope-bench.example.json scope-bench.json
@@ -28,8 +28,9 @@ make bench
 `make bootstrap` spends nothing and is safe to re-run; `make preflight` re-checks later.
 Results land in the config's `out` directory, with one row per run in `rows.jsonl`.
 
-On Docker Desktop (including WSL2), read BENCHMARK.md section 1.1 first: the target must be
-published on loopback, not the bridge gateway. Three settings, no code change.
+On Docker Desktop (including WSL2), read the "Docker Desktop and WSL2" section of
+BENCHMARK.md first: the target must be published on loopback, not the bridge gateway.
+Three settings, no code change.
 
 ## What the pre-flight checks
 
@@ -38,6 +39,59 @@ the agent image built from the agent source in your clone; `uv.lock` and `.pytho
 target's host port; your key and its credit; free memory; leftovers; the fence, tested by trying
 to break out of it; and a real sandbox created, written to, read back and torn down. It exits
 non-zero naming the problem.
+
+## Reproducing the design-vs-plain comparison
+
+`make bench` uses `bench.example.json`, which runs Cairn and Strix. It does not reproduce the
+two DSPy arms behind the crafted-exploit figures (2.90 vs 1.20). Those two need their own
+configs, and the arm is chosen by environment variables, not by the config:
+
+```bash
+# design arm: plan-act-verify, no cross-run memory          (20 runs, about $0.12)
+DSPY_REASON=memory \
+  uv run --no-sync python -m harness.bench --config bench-val-memory.json
+
+# plain arm: flat ReAct, active recon off                   (20 runs, about $0.07)
+DSPY_REASON=react DSPY_RECON=0 \
+  uv run --no-sync python -m harness.bench --config bench-val-plain.json
+```
+
+Add `--dry-run` to either to check the setup without spending anything.
+
+Both configs pin the same model, `max_requests` 40, catalog off, a fresh target per run, and
+`scope-val-juice.json` (40 requests, `mode` non-invasive, `memory` 1536m, port 3011). Do not
+substitute `scope-step3-parity.json`: it publishes on port 3001 and asks for 2g, so its runs
+carry a different confinement string and are not comparable.
+
+The two configs carry the Docker Desktop and WSL2 settings, which is where the recorded runs
+were made. **On a plain Linux daemon, delete `juice_bind` and `juice_host` from both.** The
+defaults are the bridge gateway `172.17.0.1`, which is where that daemon publishes and reads
+the target; loopback is unreachable from containers there. Leave `juice_port` at 3011, and
+leave `scope-val-juice.json` alone either way: the fence maps `host.docker.internal` to the
+host gateway on both, so its upstream resolves on both.
+
+`DSPY_KB_PATH` must stay unset for both. Setting it adds a cross-run store, which is a third
+arm, not this comparison.
+
+### Expected result
+
+The recorded results come from commit `e050c6b` on this branch, 20 runs per arm, DeepSeek
+flash, catalog off, Juice Shop v17.1.0. Later commits on the branch add only this guide and
+the config files above; no harness, agent or lockfile code differs from `e050c6b`.
+
+| arm | proven mean | SD | range | crafted exploits | SD | range | $/run | $ total |
+|---|---|---|---|---|---|---|---|---|
+| design (memory) | 4.90 | 1.59 | 3-7 | 2.90 | 1.59 | 1-5 | 0.0061 | 0.1214 |
+| plain (react) | 3.30 | 0.87 | 2-5 | 1.20 | 0.83 | 0-3 | 0.0037 | 0.0742 |
+
+On crafted exploits: Mann-Whitney p=0.00099 (rank-biserial +0.59), Welch t p=0.00021
+(Cohen's d +1.34). Four of the 20 plain runs proved no exploit at all; none of the design runs
+did. Both arms sit on the same page-visit floor of about 2, so compare crafted exploits, not
+the proven total.
+
+The two arms differ in two settings at once: the reasoning mode, and active recon, which is on
+in the design arm and off in the plain one. The gap measures the design package as a whole, not
+the reasoning mode by itself.
 
 ## Comparing your numbers with ours
 
