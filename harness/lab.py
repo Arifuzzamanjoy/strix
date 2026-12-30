@@ -177,6 +177,32 @@ def _published_ports(container: str) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+def _restore_spec(container: str) -> tuple[str, str] | None:
+    """A running container's image and published port, in the form ``docker run -p`` takes.
+
+    Read before the container is removed, so that what was serving can be put back if its
+    replacement will not start. None means there was nothing to put back, or that docker would
+    not say -- never that the container was unpublished.
+    """
+    code, out = _docker(
+        "inspect", container, "--format", "{{.Config.Image}}|{{json .HostConfig.PortBindings}}"
+    )
+    if code != 0:
+        return None
+    image, _, raw = out.strip().partition("|")
+    try:
+        bindings = json.loads(raw)
+    except ValueError:
+        return None
+    if not image or not isinstance(bindings, dict):
+        return None
+    for binding in bindings.get("3000/tcp") or []:
+        port = str(binding.get("HostPort") or "")
+        if port:
+            return image, f"{binding.get('HostIp') or ''}:{port}:3000".lstrip(":")
+    return None
+
+
 @dataclass(frozen=True)
 class JuiceShop:
     """A disposable Juice Shop the harness owns for the length of the benchmark."""
@@ -224,7 +250,15 @@ class JuiceShop:
         )
 
     def _recreate(self) -> None:
-        """Remove the container and start a brand-new one, bound off the public interface."""
+        """Remove the container and start a brand-new one, bound off the public interface.
+
+        The old one has to go before the new one can take its port, so a start that fails
+        leaves the machine with no target at all: a tuning run asking for the bridge gateway,
+        which Docker Desktop cannot publish on, took down a Juice Shop that had been serving
+        on loopback for the rest of the work. Whatever was there is started again before the
+        failure is raised, so a target this call did not manage to replace is not left down.
+        """
+        previous = _restore_spec(self.container)
         _docker("rm", "-f", self.container)
         code, out = _docker(
             "run",
@@ -236,9 +270,23 @@ class JuiceShop:
             self.image,
         )
         if code != 0:
-            raise LabError(f"could not start {self.container}: {out.strip()}")
+            raise LabError(
+                f"could not start {self.container}: {out.strip()}{self._put_back(previous)}"
+            )
         self._verify_published()
         self._wait_ready()
+
+    def _put_back(self, previous: tuple[str, str] | None) -> str:
+        """Start again what the failed recreate removed, and say whether that worked."""
+        if previous is None:
+            return ""
+        image, publish = previous
+        # A start can fail with the container created, so the name has to be freed first.
+        _docker("rm", "-f", self.container)
+        code, out = _docker("run", "-d", "--name", self.container, "-p", publish, image)
+        if code != 0:
+            return f"; what was running there could not be started again: {out.strip()}"
+        return f"; what was running there has been started again on {publish}"
 
     def _verify_published(self) -> None:
         """Fail when Docker started the container without actually publishing the port.

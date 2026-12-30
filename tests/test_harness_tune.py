@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from harness import tune
+from harness import lab, tune
 from harness.frameworks.dspy_agent import SAVED as DSPY_FINDINGS
 from harness.lab import Challenge, JuiceShop, LandedBoard, WebGoat
 from harness.optimize import Feedback, ReflectiveOptimizer, RunConfig, Score
@@ -436,3 +436,61 @@ def test_select_board_picks_the_right_scoreboard() -> None:
     assert isinstance(tune.select_board("challenges"), JuiceShop)
     assert isinstance(tune.select_board("webgoat"), WebGoat)
     assert isinstance(tune.select_board("landed"), LandedBoard)
+
+
+def test_the_board_keeps_the_lab_defaults_when_nothing_is_asked_for() -> None:
+    """A run that passes none of the three must behave exactly as it did before they existed."""
+    shop = tune.select_board("challenges")
+    assert isinstance(shop, JuiceShop)
+    assert (shop.port, shop.bind, shop.host) == (
+        lab.DEFAULT_PORT,
+        lab.DEFAULT_HOST,
+        lab.DEFAULT_HOST,
+    )
+
+
+def test_the_board_takes_the_port_and_addresses_it_is_given() -> None:
+    """Docker Desktop cannot publish on the bridge gateway, so the lab must take loopback."""
+    shop = tune.select_board("challenges", port=3011, bind="127.0.0.1", host="127.0.0.1")
+    assert isinstance(shop, JuiceShop)
+    assert (shop.port, shop.bind, shop.host) == (3011, "127.0.0.1", "127.0.0.1")
+    assert shop.api() == "http://127.0.0.1:3011"
+    # The image stays pinned by digest: where the target is published is not what it is.
+    assert shop.image == lab.DEFAULT_IMAGE
+
+
+def test_the_juice_flags_reach_the_board(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The flags are only worth having if tune() hands them to the lab it builds."""
+    seen: dict[str, object] = {}
+
+    def fake_select(board: str, **kwargs: object) -> object:
+        seen.update({"board": board, **kwargs})
+        raise SystemExit(0)  # stop before anything is started
+
+    monkeypatch.setattr(tune, "select_board", fake_select)
+    with pytest.raises(SystemExit):
+        tune.main(
+            [
+                "--mock",
+                "--juice-port",
+                "3011",
+                "--juice-bind",
+                "127.0.0.1",
+                "--juice-host",
+                "127.0.0.1",
+            ]
+        )
+    assert seen == {"board": "challenges", "port": 3011, "bind": "127.0.0.1", "host": "127.0.0.1"}
+
+
+def test_the_juice_flags_default_to_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, object] = {}
+
+    def fake_select(board: str, **kwargs: object) -> object:
+        seen.update({"board": board, **kwargs})
+        raise SystemExit(0)
+
+    monkeypatch.setattr(tune, "select_board", fake_select)
+    with pytest.raises(SystemExit):
+        tune.main(["--mock"])
+    assert seen == {"board": "challenges", "port": None, "bind": None, "host": None}

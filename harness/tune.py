@@ -32,7 +32,7 @@ import json
 import os
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -567,13 +567,25 @@ def demo_dataset(holdout_families: Sequence[str], path: Path | None) -> traces.S
     return mined
 
 
-def select_board(board: str) -> Scoreboard:
+def select_board(
+    board: str,
+    *,
+    port: int | None = None,
+    bind: str | None = None,
+    host: str | None = None,
+) -> Scoreboard:
     """The scoreboard to score against.
 
     Juice Shop's own challenge record by default; WebGoat's own per-user solved record
     (``webgoat``), the second, unseen target that measures generality; or the off-target
     training oracle that scores by what the agent's run says the target acted on (``landed``),
     for a practice app like DVWA that publishes no solved record.
+
+    ``port``, ``bind`` and ``host`` override where the fresh Juice Shop is published and where
+    its challenge record is read, the way a bench config's ``juice_port``, ``juice_bind`` and
+    ``juice_host`` do. Each defaults to the lab's own value, so a run that passes none behaves
+    exactly as before. They are what makes this usable on Docker Desktop, which cannot publish
+    on the bridge gateway the lab binds to by default.
     """
     if board == "landed":
         return LandedBoard(RUNS_DIR)
@@ -581,7 +593,13 @@ def select_board(board: str) -> Scoreboard:
         # Blind: no seeded account. WebGoat reads the newest run's findings here to learn which
         # account the agent registered for itself, so the run stays URL-only like Juice Shop.
         return WebGoat(runs_dir=RUNS_DIR)
-    return JuiceShop()
+    shop = JuiceShop()
+    return replace(
+        shop,
+        port=shop.port if port is None else port,
+        bind=bind or shop.bind,
+        host=host or shop.host,
+    )
 
 
 def tune(args: argparse.Namespace) -> tuple[int, str]:
@@ -626,7 +644,7 @@ def tune(args: argparse.Namespace) -> tuple[int, str]:
         if snap is not None:
             demos, dead = json.dumps(snap.demos), frozenset(snap.dead)
 
-    lab = select_board(args.board)
+    lab = select_board(args.board, port=args.juice_port, bind=args.juice_bind, host=args.juice_host)
     floor: frozenset[str] = frozenset()
     if args.credit == "beyond-catalog" and catalog and isinstance(lab, JuiceShop):
         floor = measure_floor(lab, str(args.scope), args.target, args.model)
@@ -743,6 +761,23 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         metavar="PATH",
         help="freeze the mined dataset here and reuse it, so arms share one dataset",
+    )
+    parser.add_argument(
+        "--juice-port",
+        type=int,
+        metavar="PORT",
+        help="host port the fresh Juice Shop is published on (default: the lab's own)",
+    )
+    parser.add_argument(
+        "--juice-bind",
+        metavar="ADDRESS",
+        help="address that port is published on; 127.0.0.1 on Docker Desktop, which cannot "
+        "publish on the bridge gateway the lab uses by default",
+    )
+    parser.add_argument(
+        "--juice-host",
+        metavar="ADDRESS",
+        help="address the harness reads the challenge record at (set it with --juice-bind)",
     )
     parser.add_argument("--mock", action="store_true", help="no model call, no spend")
     parser.add_argument("--dry-run", action="store_true", help="print the plan and exit")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -89,10 +90,12 @@ def test_reset_recreates_container_and_returns_fresh(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(JuiceShop, "_fetch", lambda _self: [])  # a fresh target: nothing solved
     before = JuiceShop(image="img", container="js", port=3002).reset()
     assert before == []  # reset confirms the target is fresh and returns the empty baseline
-    assert calls[0] == ("rm", "-f", "js")
+    assert ("rm", "-f", "js") in calls
     # The port is published on the bridge gateway, not 0.0.0.0, so the target is not exposed
     # on the VM's public interface; the host scorer and the fenced attacker still reach it.
-    assert calls[1] == ("run", "-d", "--name", "js", "-p", f"{lab.DEFAULT_HOST}:3002:3000", "img")
+    assert [c for c in calls if c[0] == "run"] == [
+        ("run", "-d", "--name", "js", "-p", f"{lab.DEFAULT_HOST}:3002:3000", "img")
+    ]
 
 
 def test_reset_retries_until_target_is_fresh(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -126,7 +129,53 @@ def test_reset_binds_to_requested_address(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(lab, "_docker", lambda *a: (calls.append(a), (0, "id"))[1])
     monkeypatch.setattr(JuiceShop, "_fetch", lambda _self: [])
     JuiceShop(image="img", container="js", port=3002, bind="127.0.0.1").reset()
-    assert calls[1] == ("run", "-d", "--name", "js", "-p", "127.0.0.1:3002:3000", "img")
+    assert [c for c in calls if c[0] == "run"] == [
+        ("run", "-d", "--name", "js", "-p", "127.0.0.1:3002:3000", "img")
+    ]
+
+
+def test_a_failed_start_puts_the_running_target_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The old container goes before the new one can take its port.
+
+    A tuning run that asked for the bridge gateway, which Docker Desktop cannot publish on,
+    removed a Juice Shop serving on loopback and then failed to start its replacement, leaving
+    the machine with no target at all.
+    """
+    calls: list[tuple[str, ...]] = []
+
+    def fake_docker(*args: str) -> tuple[int, str]:
+        calls.append(args)
+        if args[0] == "inspect":
+            spec = {"3000/tcp": [{"HostIp": "127.0.0.1", "HostPort": "3011"}]}
+            return 0, f"was/img|{json.dumps(spec)}"
+        if args[0] == "run" and "172.17.0.1:3001:3000" in args:
+            return 1, "ports are not available: exposing port TCP 172.17.0.1:3001"
+        return 0, "id"
+
+    monkeypatch.setattr(lab, "_docker", fake_docker)
+    put_back = re.escape("has been started again on 127.0.0.1:3011:3000")
+    with pytest.raises(LabError, match=put_back):
+        JuiceShop(image="img", container="js", port=3001).reset()
+    assert ("run", "-d", "--name", "js", "-p", "127.0.0.1:3011:3000", "was/img") in calls
+
+
+def test_a_failed_start_says_so_when_it_cannot_put_the_target_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every start failing is still an error, and it must not claim the target is back."""
+    monkeypatch.setattr(lab, "_docker", lambda *a: (0, "{}") if a[0] == "inspect" else (1, "no"))
+    with pytest.raises(LabError, match="could not start js: no") as raised:
+        JuiceShop(container="js").reset()
+    assert "started again" not in str(raised.value)
+
+
+def test_nothing_is_put_back_when_nothing_was_running(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A first start has no predecessor, so the failure reads as it always did."""
+    monkeypatch.setattr(
+        lab, "_docker", lambda *a: (1, "no such object") if a[0] == "inspect" else (1, "boom")
+    )
+    with pytest.raises(LabError, match=r"could not start js: boom$"):
+        JuiceShop(container="js").reset()
 
 
 def _docker_publishing(bindings: object) -> Any:
