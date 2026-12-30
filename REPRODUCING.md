@@ -34,9 +34,9 @@ to either to check the setup without spending anything. `make bootstrap` spends 
 safe to re-run; `make preflight` re-checks later. Results land in the config's `out` directory,
 one row per run in `rows.jsonl`.
 
-On Docker Desktop (including WSL2), read the "Docker Desktop and WSL2" section of
-BENCHMARK.md first: the target must be published on loopback, not the bridge gateway.
-Three settings, no code change.
+The two configs are set up for Docker Desktop and WSL2. **On a plain Linux Docker daemon, delete
+`juice_bind` and `juice_host` from both files before `make bootstrap`.** The comparison section
+below says why.
 
 `make bench` is a different, optional benchmark: it runs `bench.example.json`, which compares
 Cairn and Strix on port 3001. Nothing above fetches Cairn, so build its image first by the
