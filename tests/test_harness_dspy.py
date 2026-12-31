@@ -1891,15 +1891,15 @@ def test_dspy_adapter_confines_the_agent_container() -> None:
     assert guard["tmpfs"][dspy_agent.BROWSER_SCRATCH] == "size=256m,mode=1777"
 
 
-def test_instruction_defaults_to_empty_so_an_ordinary_run_is_unchanged(
+def test_instruction_defaults_to_the_strong_base(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Unset DSPY_INSTRUCTION means no instruction: the recorded grids stay byte-identical."""
+    """Unset DSPY_INSTRUCTION means the strong base: a scored grid earned it the default slot."""
     monkeypatch.delenv("DSPY_INSTRUCTION", raising=False)
-    assert dspy_agent.DspyAgent()._instruction == ""
-    # Item 1: the unset default is the single flip point, "" today so grids stay byte-identical.
-    assert dspy_agent.DEFAULT_INSTRUCTION == ""
-    assert dspy_agent.DspyAgent()._instruction == dspy_agent.DEFAULT_INSTRUCTION
+    # The default is now the strong base (beat the empty baseline on both models tried); the empty
+    # no-instruction baseline stays reachable by setting DSPY_INSTRUCTION="" explicitly (below).
+    assert dspy_agent.DEFAULT_INSTRUCTION == dspy_agent.STRONG_BASE_INSTRUCTION
+    assert dspy_agent.DspyAgent()._instruction == dspy_agent.STRONG_BASE_INSTRUCTION
 
 
 def test_explicit_instruction_is_passed_through_verbatim(

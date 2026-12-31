@@ -56,12 +56,14 @@ STRONG_BASE_INSTRUCTION = (
     "verified result before moving on; do not stop at observation while leads and request "
     "budget remain."
 )
-# The instruction a run gets when DSPY_INSTRUCTION is unset. It is "" today, so an ordinary run
-# carries no instruction and stays byte-identical to the recorded grids. Flipping the strong base
-# to the default is this one line -- set it to STRONG_BASE_INSTRUCTION -- and nothing else; do that
-# only once a scored grid confirms the strong base beats the empty baseline, because the flip
-# redefines what the baseline arm measures. @strong stays available either way for explicit opt-in.
-DEFAULT_INSTRUCTION = ""
+# The instruction a run gets when DSPY_INSTRUCTION is unset. It is the strong base: a scored grid
+# earned it the default, beating the empty baseline on both models tried (deepseek-flash about
+# +20% crafted; GLM-5.3 about 3.9x, Welch p=0.02, with the empty default's zero-result rate cut
+# from 62% to 38%). This is the harness wrapper, not the agent image (runner.py/browse.py), so
+# recorded runs stay hash-comparable; what changed is that an unset run now measures the strong
+# base rather than the empty one. For the empty no-instruction baseline, set DSPY_INSTRUCTION=""
+# explicitly; any other value is passed through verbatim, and @strong still resolves here by name.
+DEFAULT_INSTRUCTION = STRONG_BASE_INSTRUCTION
 # The image's non-root user, and the browser's writable scratch. Chromium insists on a writable
 # home and profile directory, so with a read-only root those are the one tmpfs it gets - small
 # on purpose, and gone when the container exits.
