@@ -639,10 +639,10 @@ def test_runner_react_memory_chains_state_across_rounds(monkeypatch: pytest.Monk
         "m", "http://gw/llm", "rules", "http://t", "active", [{"path": "/"}], "base plan", budget=12
     )
 
-    # One planning pass and one ReAct round per MEMORY_ROUNDS, against the one shared budget.
-    assert len(planner_states) == runner.MEMORY_ROUNDS
-    assert len(agent_states) == runner.MEMORY_ROUNDS
-    assert len([r for r in sink if r.get("path") == "/probe"]) == runner.MEMORY_ROUNDS
+    # With no discovered leads the loop runs exactly the floor (MEMORY_MIN_ROUNDS) rounds.
+    assert len(planner_states) == runner.MEMORY_MIN_ROUNDS
+    assert len(agent_states) == runner.MEMORY_MIN_ROUNDS
+    assert len([r for r in sink if r.get("path") == "/probe"]) == runner.MEMORY_MIN_ROUNDS
     # Chaining: round one starts with an empty state; a later round carries what landed earlier.
     assert planner_states[0] == "auth: anonymous"
     assert any("GET /probe -> 200" in state for state in planner_states[1:])
@@ -1897,6 +1897,9 @@ def test_instruction_defaults_to_empty_so_an_ordinary_run_is_unchanged(
     """Unset DSPY_INSTRUCTION means no instruction: the recorded grids stay byte-identical."""
     monkeypatch.delenv("DSPY_INSTRUCTION", raising=False)
     assert dspy_agent.DspyAgent()._instruction == ""
+    # Item 1: the unset default is the single flip point, "" today so grids stay byte-identical.
+    assert dspy_agent.DEFAULT_INSTRUCTION == ""
+    assert dspy_agent.DspyAgent()._instruction == dspy_agent.DEFAULT_INSTRUCTION
 
 
 def test_explicit_instruction_is_passed_through_verbatim(
@@ -1916,6 +1919,9 @@ def test_strong_base_sentinel_expands_to_the_canned_strategy(
     assert got == dspy_agent.STRONG_BASE_INSTRUCTION
     assert got != dspy_agent.STRONG_BASE
     assert "exposed files, backups, metrics" in got
+    # Item 2: the follow-through directive (turn each lead into a verified result) is folded in.
+    assert "follow it through" in got
+    assert "do not stop at observation" in got
 
 
 def test_empty_instruction_stays_empty_not_the_strong_base(
@@ -1924,3 +1930,148 @@ def test_empty_instruction_stays_empty_not_the_strong_base(
     """An explicit empty string is the no-instruction baseline, never the strong base."""
     monkeypatch.setenv("DSPY_INSTRUCTION", "")
     assert dspy_agent.DspyAgent()._instruction == ""
+
+
+# --- Item 3: control-loop hardening (plan/act/verify termination) -------------------------------
+
+
+def test_runner_pending_leads_counts_only_unproved_routes() -> None:
+    runner = _load_runner()
+    routes = ["/metrics", "/ftp", "/rest/products/search", "/api/Users"]
+    log = [
+        (runner.Subgoal("idor", "GET", "/metrics"), "achieved", "GET /metrics -> 200"),
+        (runner.Subgoal("auth", "POST", "/ftp"), "failed", "no landing"),
+        (runner.Subgoal("sqli", "GET", "/rest/products/search"), "inconclusive", "no reach"),
+    ]
+    # /metrics is proved; /ftp and /rest/products/search were attempted but not proved, and
+    # /api/Users untouched -> three routes remain open.
+    assert runner.pending_leads(routes, log) == 3
+    assert runner.pending_leads(routes, []) == 4
+    assert runner.pending_leads([], log) == 0
+
+
+def test_runner_memory_rounds_cap_tracks_budget_within_bounds() -> None:
+    runner = _load_runner()
+    assert runner.memory_rounds_cap(0) == runner.MEMORY_MIN_ROUNDS
+    assert runner.memory_rounds_cap(2) == runner.MEMORY_MIN_ROUNDS  # floor wins for tiny budgets
+    assert runner.memory_rounds_cap(8) == 8  # between floor and ceiling, budget sets it
+    assert runner.memory_rounds_cap(999) == runner.MEMORY_MAX_ROUNDS  # ceiling caps a big budget
+
+
+def test_runner_continue_loop_runs_the_floor_then_stops_without_open_leads() -> None:
+    runner = _load_runner()
+    mn = runner.MEMORY_MIN_ROUNDS
+    # Below the floor the loop always runs, even with no open leads.
+    for r in range(mn):
+        assert runner.continue_memory_loop(r, budget_left=40, leads_open=0, max_rounds=16) is True
+    # At the floor with no open leads it stops; with an open lead it keeps going.
+    assert runner.continue_memory_loop(mn, budget_left=40, leads_open=0, max_rounds=16) is False
+    assert runner.continue_memory_loop(mn, budget_left=40, leads_open=1, max_rounds=16) is True
+
+
+def test_runner_continue_loop_stops_on_spent_budget_even_with_open_leads() -> None:
+    runner = _load_runner()
+    # A spent budget stops the loop whatever else holds -- even before the floor is met.
+    assert runner.continue_memory_loop(0, budget_left=0, leads_open=5, max_rounds=16) is False
+    assert runner.continue_memory_loop(1, budget_left=-1, leads_open=5, max_rounds=16) is False
+
+
+def test_runner_continue_loop_respects_the_max_rounds_ceiling() -> None:
+    runner = _load_runner()
+    # Past the ceiling the loop stops even with budget and open leads, so token spend is bounded.
+    assert runner.continue_memory_loop(16, budget_left=40, leads_open=9, max_rounds=16) is False
+    assert runner.continue_memory_loop(15, budget_left=40, leads_open=9, max_rounds=16) is True
+
+
+def test_runner_continue_loop_is_the_early_exit_fix() -> None:
+    """The regression this item fixes: budget and leads to spare must not end the run.
+
+    The old loop stopped after MEMORY_MIN_ROUNDS; here, past the floor with budget unspent and a
+    lead still open, the loop keeps attacking instead of returning an empty/zero-result run.
+    """
+    runner = _load_runner()
+    past_floor = runner.MEMORY_MIN_ROUNDS + 1
+    assert runner.continue_memory_loop(past_floor, budget_left=20, leads_open=2, max_rounds=16)
+
+
+# --- Item 4: cross-run strategy memory carries only successful, generic classes ------------------
+
+
+def test_runner_prune_unproven_keeps_only_classes_that_won() -> None:
+    runner = _load_runner()
+    insights = [
+        {"technique": "sqli", "wins": 2, "attempts": 4},
+        {"technique": "xss", "wins": 0, "attempts": 5},
+        {"technique": "idor", "wins": 1, "attempts": 1},
+    ]
+    kept = runner.prune_unproven(insights)
+    assert [i["technique"] for i in kept] == ["sqli", "idor"]  # xss never won -> dropped
+
+
+def test_runner_kb_insight_stores_no_target_specific_data() -> None:
+    """The store must carry generic technique classes only -- never a path, payload, or id.
+
+    Feed a sink full of target-specific paths and an injected credential; the distilled insight
+    must expose only {technique, wins, attempts} and leak none of that detail.
+    """
+    runner = _load_runner()
+    sink = [
+        {
+            "method": "GET",
+            "path": "/rest/products/search?q=qwert') UNION SELECT password",
+            "status": 200,
+        },
+        {
+            "method": "POST",
+            "path": "/rest/user/login",
+            "status": 200,
+            "form": {"email": "admin@juice-sh.op' OR 1=1--", "password": "secret"},
+        },
+    ]
+    claimed = [{"title": "SQL injection in product search", "evidence": "dumped Users table"}]
+    insights = runner.distill_insights(sink, claimed)
+    assert insights, "expected at least one distilled class"
+    for entry in insights:
+        assert set(entry) == {"technique", "wins", "attempts"}
+        blob = json.dumps(entry).lower()
+        for leak in ("juice-sh.op", "password", "secret", "/rest/", "union select", "admin@"):
+            assert leak not in blob, f"target-specific data leaked into the store: {leak}"
+
+
+# --- Item 5: endpoint-discovery coverage seeds generic common-exposure leads ---------------------
+
+
+def test_runner_with_exposure_leads_adds_generic_endpoints_after_discovered() -> None:
+    runner = _load_runner()
+    discovered = ["/api/Users", "/rest/basket"]
+    out = runner.with_exposure_leads(discovered)
+    assert out[:2] == discovered  # real discoveries keep priority
+    for route in ("/metrics", "/.git/config", "/ftp", "/backup"):
+        assert route in out  # generic exposure categories are now leads
+    assert len(out) == len(set(out))  # deduped
+
+
+def test_runner_with_exposure_leads_respects_the_cap_and_dedupes() -> None:
+    runner = _load_runner()
+    # A discovered route that coincides with an exposure lead is not duplicated.
+    out = runner.with_exposure_leads(["/metrics", "/x"], cap=5)
+    assert out.count("/metrics") == 1
+    assert len(out) <= 5
+    assert out[0] == "/metrics" and out[1] == "/x"  # discovered order preserved
+
+
+def test_runner_discover_surface_feeds_exposure_leads_into_the_work_queue() -> None:
+    """End to end: a target whose HTML names no backup/metrics route still surfaces them."""
+    runner = _load_runner()
+    pages = {
+        "/": (200, "<html><script src='/main.js'></script></html>"),
+        "/main.js": (200, "var u='/api/Users'"),
+    }
+
+    def fetch(path: str) -> tuple[int, str]:
+        return pages.get(path, (404, ""))
+
+    surface = runner.discover_surface(fetch)
+    routes = surface["routes"]
+    assert "/api/Users" in routes  # discovered from the bundle
+    assert "/metrics" in routes and "/ftp" in routes  # generic exposures seeded as leads

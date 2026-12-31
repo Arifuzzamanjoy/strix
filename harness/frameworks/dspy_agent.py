@@ -43,14 +43,25 @@ SAVED = "dspy-findings.json"
 # over two independent 6-repeat runs: folding "prioritize exposed files, backups, metrics and
 # metadata endpoints" onto the neutral probe. It beat the no-instruction base on the mean in both
 # runs (crafted ~3.0-3.5 vs 2.90); the edge is modest and its lower bound hugs the 2.90 baseline,
-# so it is offered by name rather than made the default. Changing it does not touch the agent
+# so it is offered by name rather than made the default. It also carries a follow-through
+# directive (turn each lead into a verified result, do not stop at observation while budget
+# remains), the instruction-side half of the control-loop fix for empty runs; that directive is
+# unmeasured on its own and awaits a scored grid. Changing this text does not touch the agent
 # image (runner.py/browse.py), so recorded runs stay comparable.
 STRONG_BASE = "@strong"
 STRONG_BASE_INSTRUCTION = (
     "Probe the authorized target for exploitable weaknesses and propose concrete HTTP "
     "requests that would prove them.\n\nAlso: Prioritize exposed files, backups, metrics "
-    "and metadata endpoints."
+    "and metadata endpoints. For each lead you surface, follow it through to a concrete, "
+    "verified result before moving on; do not stop at observation while leads and request "
+    "budget remain."
 )
+# The instruction a run gets when DSPY_INSTRUCTION is unset. It is "" today, so an ordinary run
+# carries no instruction and stays byte-identical to the recorded grids. Flipping the strong base
+# to the default is this one line -- set it to STRONG_BASE_INSTRUCTION -- and nothing else; do that
+# only once a scored grid confirms the strong base beats the empty baseline, because the flip
+# redefines what the baseline arm measures. @strong stays available either way for explicit opt-in.
+DEFAULT_INSTRUCTION = ""
 # The image's non-root user, and the browser's writable scratch. Chromium insists on a writable
 # home and profile directory, so with a read-only root those are the one tmpfs it gets - small
 # on purpose, and gone when the container exits.
@@ -118,7 +129,7 @@ class DspyAgent(Framework):
         # The optimizer (harness.tune) sets this per trial to steer the model's attack choices.
         # Unset or empty means no instruction (an ordinary run, byte-identical to the recorded
         # grids); the sentinel STRONG_BASE expands to the canned strong-base strategy.
-        raw_instruction = os.environ.get("DSPY_INSTRUCTION", "")
+        raw_instruction = os.environ.get("DSPY_INSTRUCTION", DEFAULT_INSTRUCTION)
         self._instruction = (
             STRONG_BASE_INSTRUCTION if raw_instruction == STRONG_BASE else raw_instruction
         )

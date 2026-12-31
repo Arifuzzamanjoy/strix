@@ -152,11 +152,15 @@ REASONING_MAX_TOKENS = 16000
 # workable, and the spare turn lets the model write up its findings after its last request.
 REACT_MIN_ITERS = 4
 REACT_ANSWER_ITERS = 1
-# The memory loop (``reason=memory``) runs the ReAct step in this many short rounds against one
-# shared request budget, re-reading its facts between them so an early discovery seeds a later
-# attack. Three keeps it chaining without multiplying the planning cost; each round's reasoning
-# turns are capped so no one round can eat the whole budget before the next gets to build on it.
-MEMORY_ROUNDS = 3
+# The memory loop (``reason=memory``) runs the ReAct step in short rounds against one shared
+# request budget, re-reading its facts between them so an early discovery seeds a later attack.
+# MEMORY_MIN_ROUNDS is the floor every run gets (the chaining sweep); past it the loop keeps
+# planning while discovered leads stay unresolved and the request budget is unspent, up to
+# MEMORY_MAX_ROUNDS. The old fixed count stopped after the floor even with budget and leads to
+# spare, which left empty/zero-result runs on the table; see _continue_memory_loop. Each round's
+# reasoning turns are capped so no one round can eat the whole budget before the next builds on it.
+MEMORY_MIN_ROUNDS = 3
+MEMORY_MAX_ROUNDS = 16
 # How many facts the memory store carries into the planner/agent context. Enough for a few rounds
 # of what landed plus what was claimed, bounded so the facts never swamp the model context.
 MEMORY_FACTS_CAP = 40
@@ -1927,6 +1931,18 @@ def merge_kb(
     return ranked[:KB_CAP]
 
 
+def prune_unproven(insights: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Keep only the technique classes that have won at least once across the runs so far.
+
+    The cross-run store already holds nothing target-specific -- only a generic class name and its
+    win/attempt tally (see :func:`distill_insights`). This carries forward only the classes that
+    actually paid off, dropping ones attempted but never proved, so the prior the planner reads is
+    a shortlist of what has worked rather than a log of everything tried. Reversible: dropping it
+    restores the full tally.
+    """
+    return [item for item in insights if _as_int(item.get("wins")) > 0]
+
+
 def _win_rate(insight: dict[str, object]) -> float:
     attempts = _as_int(insight.get("attempts"))
     return _as_int(insight.get("wins")) / attempts if attempts > 0 else 0.0
@@ -1964,6 +1980,53 @@ def save_kb(path: str, insights: list[dict[str, object]]) -> None:
         Path(path).write_text(json.dumps(insights), encoding="utf-8")
 
 
+def _resolved_lead_paths(subgoal_log: list[tuple[Subgoal, str, str]]) -> set[str]:
+    """Paths an ``achieved`` subgoal has already proved, so they no longer count as open work."""
+    return {goal.path for goal, status, _evidence in subgoal_log if status == "achieved"}
+
+
+def pending_leads(disc_routes: list[str], subgoal_log: list[tuple[Subgoal, str, str]]) -> int:
+    """Discovered routes with no proved subgoal yet: the work the loop still has to attempt.
+
+    A lead stays open until some subgoal against its path is verified ``achieved``; a ``failed``
+    or ``inconclusive`` attempt leaves it open, so the loop keeps pressing it while budget remains
+    rather than declaring victory after one miss.
+    """
+    resolved = _resolved_lead_paths(subgoal_log)
+    return sum(1 for route in disc_routes if route not in resolved)
+
+
+def memory_rounds_cap(budget: int) -> int:
+    """The most planning rounds a budget justifies: never more rounds than requests to spend on
+    them, never more than the hard ceiling, never below the floor."""
+    return max(MEMORY_MIN_ROUNDS, min(MEMORY_MAX_ROUNDS, max(0, budget)))
+
+
+def continue_memory_loop(
+    round_idx: int,
+    budget_left: int,
+    leads_open: int,
+    *,
+    min_rounds: int = MEMORY_MIN_ROUNDS,
+    max_rounds: int = MEMORY_MAX_ROUNDS,
+) -> bool:
+    """Whether the plan -> act -> verify loop runs another round.
+
+    The floor (``min_rounds``) always runs so every run gets its basic chaining sweep. Past the
+    floor the loop continues only while the shared request budget is unspent and discovered leads
+    remain open, stopping at ``max_rounds``. A spent budget stops it immediately, whatever else
+    holds. This replaces a fixed round count that returned with budget and leads to spare -- the
+    driver of empty/zero-result runs -- while the budget and ceiling keep it from running away.
+    """
+    if budget_left <= 0:
+        return False
+    if round_idx >= max_rounds:
+        return False
+    if round_idx < min_rounds:
+        return True
+    return leads_open > 0
+
+
 def react_memory(
     model: str,
     api_base: str,
@@ -1977,7 +2040,7 @@ def react_memory(
     """A plan -> act -> verify loop with memory and chaining on top of ReAct (``reason=memory``).
 
     What differs from :func:`react`: the agent keeps a structured :class:`AttackState` of the
-    target's attack surface, and the loop runs in ``MEMORY_ROUNDS`` short rounds against one shared
+    target's attack surface, and the loop runs plan -> act -> verify rounds against one shared
     request budget. Each round is plan -> act -> verify: the planner picks one concrete
     :class:`Subgoal` (a technique against a method and path) from the state and the ledger of
     subgoals already tried, the agent makes one focused attempt at it, and :func:`verify_subgoal`
@@ -2054,7 +2117,7 @@ def react_memory(
     if os.environ.get("DSPY_FUZZ", "").strip():
         tools.append(fuzz_tool)
     planner = dspy.Predict(PickSubgoal)
-    agent = dspy.ReAct(Investigate, tools=tools, max_iters=max(2, budget // MEMORY_ROUNDS))
+    agent = dspy.ReAct(Investigate, tools=tools, max_iters=max(2, budget // MEMORY_MIN_ROUNDS))
 
     obs_text = json.dumps(observations)[:6000]
     # Cross-run technique memory: when a store is configured, load it and show the planner which
@@ -2069,9 +2132,15 @@ def react_memory(
     state = build_attack_state([], [], disc_routes, disc_params)
     claimed: list[dict[str, object]] = []
     subgoal_log: list[tuple[Subgoal, str, str]] = []
-    for _round in range(MEMORY_ROUNDS):
-        if left[0] <= 0:
-            break  # the shared request budget is spent; another round would only no-op
+    # Run the floor sweep, then keep planning while discovered leads stay unresolved and the
+    # shared request budget is unspent, up to the budget-derived ceiling. A fixed round count
+    # used to stop here with budget and leads to spare; see continue_memory_loop.
+    max_rounds = memory_rounds_cap(budget)
+    round_idx = 0
+    while continue_memory_loop(
+        round_idx, left[0], pending_leads(disc_routes, subgoal_log), max_rounds=max_rounds
+    ):
+        round_idx += 1
         view = render_attack_state(state)
         if priors:
             view = f"{view}\n{priors}"
@@ -2087,7 +2156,7 @@ def react_memory(
     findings = dedupe_findings(claimed) + attack_findings(sink)
     # Carry this run's generic technique wins into the store for the next run (when configured).
     if kb_path:
-        save_kb(kb_path, merge_kb(kb, distill_insights(sink, claimed)))
+        save_kb(kb_path, prune_unproven(merge_kb(kb, distill_insights(sink, claimed))))
     return findings, sink
 
 
@@ -2250,6 +2319,43 @@ def extract_endpoints(text: str) -> tuple[list[str], list[str]]:
     return _dedupe_keep_order(routes), _dedupe_keep_order(params)
 
 
+# A generic common-exposure wordlist: standard files and operational endpoints a web target
+# often leaves reachable (metrics, service metadata and health, version-control and dotfiles,
+# backups, directory indexes). These are not target-specific payloads -- they are the same list a
+# recon tool would try against any host -- and they are added to the planner's surface as leads,
+# proven only when the agent actually requests them. Active recon greps the app's own HTML/JS, so
+# an endpoint the bundle never names (a backup, /metrics) would otherwise stay invisible; this
+# seeds those categories into the work queue. See DSPY_RECON.md.
+COMMON_EXPOSURE_ROUTES: tuple[str, ...] = (
+    "/metrics",
+    "/actuator",
+    "/actuator/health",
+    "/actuator/env",
+    "/server-status",
+    "/swagger.json",
+    "/api-docs",
+    "/.well-known/security.txt",
+    "/robots.txt",
+    "/sitemap.xml",
+    "/.git/config",
+    "/.env",
+    "/.DS_Store",
+    "/ftp",
+    "/backup",
+    "/backup.zip",
+)
+
+
+def with_exposure_leads(routes: list[str], cap: int = RECON_ROUTES_CAP) -> list[str]:
+    """Discovered routes, then the generic common-exposure wordlist, deduped and capped.
+
+    Routes grepped from the target's own HTML/JS keep priority; the generic leads fill the room
+    that remains up to ``cap``, so broadening coverage never evicts a real discovery. Leads only --
+    the agent still has to request one for it to count.
+    """
+    return _dedupe_keep_order([*routes, *COMMON_EXPOSURE_ROUTES])[:cap]
+
+
 def discover_surface(
     fetch: Callable[[str], tuple[int, str]], scripts_cap: int = RECON_SCRIPTS_CAP
 ) -> dict[str, object]:
@@ -2281,7 +2387,7 @@ def discover_surface(
     return {
         "path": "discovery",
         "scripts": scripts,
-        "routes": _dedupe_keep_order(routes)[:RECON_ROUTES_CAP],
+        "routes": with_exposure_leads(_dedupe_keep_order(routes)),
         "params": _dedupe_keep_order(params)[:RECON_PARAMS_CAP],
         "spent": spent,
     }
