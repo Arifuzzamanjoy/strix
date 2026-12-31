@@ -139,7 +139,10 @@ class DspyAgent(Framework):
         # model's own contribution rather than the deterministic floor; ReAct lets the model
         # drive its own tool loop; reflect emits a next-strategy proposal for the tuner.
         self._catalog = os.environ.get("DSPY_CATALOG", "1") != "0"
-        self._reason = os.environ.get("DSPY_REASON", "predict")
+        # Memory is the default: it is the agent's shipped configuration (a facts store and
+        # planning on top of ReAct, see DSPY_MEMORY.md). "predict" and "react" stay available
+        # as explicit opt-in ablation arms.
+        self._reason = os.environ.get("DSPY_REASON", "memory")
         self._reflect = os.environ.get("DSPY_REFLECT") == "1"
         # Attack demos mined from earlier runs' own logs (harness/traces.py), as JSON.
         self._demos = os.environ.get("DSPY_DEMOS", "")

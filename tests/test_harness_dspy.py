@@ -348,11 +348,11 @@ def test_adapter_reads_optimizer_knobs(monkeypatch: pytest.MonkeyPatch) -> None:
     assert agent._catalog is False
     assert agent._reason == "react"
     assert agent._reflect is True
-    # The defaults reproduce an ordinary run.
+    # The default is the shipped config: catalog on, memory reason, reflect off.
     for name in ("DSPY_CATALOG", "DSPY_REASON", "DSPY_REFLECT"):
         monkeypatch.delenv(name, raising=False)
     plain = dspy_agent.DspyAgent()
-    assert plain._catalog is True and plain._reason == "predict" and plain._reflect is False
+    assert plain._catalog is True and plain._reason == "memory" and plain._reflect is False
 
 
 def test_runner_landed_and_missed_split_results() -> None:

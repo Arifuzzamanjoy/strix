@@ -120,6 +120,34 @@ budget has left, so the total stays within `budget_usd`. Results land in
 The harness internals (fence, scope, gateway, adapters) are documented in
 [`harness/README.md`](harness/README.md).
 
+### Reproduce the five arms
+
+Each arm is one `make bench` over a `bench.json` whose `"frameworks"` list selects the arm;
+the three DSPy arms share one dspy `bench.json` and differ only by the two env vars shown.
+Read the numbers from each run's `pentest_runs/benchmark-<timestamp>/RESULTS.md` — they are
+deliberately not reproduced here, so the commands never go stale against the results.
+
+```bash
+# 1. Strix       — bench.json "frameworks": ["strix"] (strix.py applies its own capped scope/budget)
+make bench
+
+# 2. Cairn       — bench.json "frameworks": ["cairn"]
+make bench
+
+# 3. DSPy predict — stripped-down baseline ablation
+DSPY_REASON=predict make bench
+
+# 4. DSPy memory  — the default/headline config (DSPY_REASON unset also selects memory)
+make bench
+
+# 5. DSPy memory + cross-run KB — opt-in; the store accumulates across repeats, and its
+#    payoff is cross-target transfer, not a single repeated target
+DSPY_KB_PATH=./kb-store make bench
+```
+
+Memory is the DSPy default; `predict` and the KB are documented ablations, not the shipped
+configuration.
+
 ## The Strix engine
 
 Strix is the upstream project this repo is forked from: autonomous AI penetration-testing

@@ -38,10 +38,11 @@ detector. The old agent could not get there:
 2. **Exploit catalog.** Fixed requests that each trip a known Juice Shop detector. No model is involved,
    so a mock run proves the whole catalog for $0.
 3. **Model.** Selected with `--reason`:
-   - `predict` (default): one call that names weaknesses and proposes extra requests, which are
-     sanitized and sent.
+   - `memory` (default): `react` plus a facts store and planning ([`DSPY_MEMORY.md`](DSPY_MEMORY.md)).
+     This is the agent's shipped configuration and the headline arm.
    - `react`: a `dspy.ReAct` loop that calls HTTP and browser tools itself, up to 12 requests.
-   - `memory`: `react` plus a facts store and planning ([`DSPY_MEMORY.md`](DSPY_MEMORY.md)).
+   - `predict`: one call that names weaknesses and proposes extra requests, which are
+     sanitized and sent. The stripped-down baseline, kept as a documented ablation arm.
 
 If the model step fails, the run keeps the catalog's findings and says so.
 

@@ -2447,7 +2447,7 @@ def main() -> int:
     mode = os.environ.get("AGENT_MODE", "non-invasive")
     budget = int(os.environ.get("AGENT_REQUEST_BUDGET", "40"))
     instruction = os.environ.get("AGENT_INSTRUCTION", "")
-    reason = os.environ.get("AGENT_REASON", "predict").lower()
+    reason = os.environ.get("AGENT_REASON", "memory").lower()
     # The deterministic catalog proves ~10 Juice Shop challenges every run, so it is the floor
     # the proven count is read against — which also means it hides whatever the model's own
     # choices add. The tuner turns it off (AGENT_CATALOG=0) to score the model alone; with it
