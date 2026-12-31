@@ -295,8 +295,8 @@ What it does **not** control for, and so what the table is not:
 - **The dspy row is not a discovery score.** With `dspy_catalog` on (the default) the agent
   sends a hand-written list of Juice Shop attacks that are known to land, before the model is
   asked anything. Those requests prove 10 challenges under a non-invasive scope and 17 under an
-  active one, every run, on this one target. Over the 20-repeat cell in this repo the model
-  added nothing on top: all 20 runs proved the same 10. So a dspy proven count read next to a
+  active one, every run, on this one target. Over the 20-repeat catalog-on cell in this repo the model
+  added nothing on top of the catalog: all 20 runs proved the same 10. So a dspy proven count read next to a
   framework that explored the app from nothing is not a comparison of ability. Set
   `"dspy_catalog": false` to score the model's own attack choices, and say which setting a
   number came from; every row and `environment.json` record it.
@@ -333,7 +333,7 @@ registration attacks) are counted the same way. They are not found the same way:
 a list of answers for this target, written by hand, and a framework with no such list has to
 find the equivalent requests itself. The catalog is deterministic, so the proven count does not
 depend on the model: a mock run (no model call, no spend) already proves the whole catalog, and
-in the 20-repeat cell measured here the model added nothing to it. That cell was catalog-on and
+in the 20-repeat cell measured here the model added nothing on top of the catalog. That cell was catalog-on and
 ran an older agent; with the catalog off the model does move the count, which is what the
 design-vs-plain comparison in [`REPRODUCING.md`](REPRODUCING.md) measures. Run with
 `"dspy_catalog": false` to measure the model instead. The full attack

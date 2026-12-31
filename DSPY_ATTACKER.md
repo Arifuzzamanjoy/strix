@@ -121,7 +121,7 @@ Later measurements use `--catalog off`, which scores the model alone.
 
 The logs cover a 20-repeat benchmark cell, six tuning trials and earlier probes.
 
-- **The model added nothing.** All 20 repeats proved the same 10 challenges (stdev 0.000). Unproven
+- **With the catalog on, the model added nothing on top of the deterministic floor.** All 20 repeats proved the same 10 challenges (stdev 0.000) because the catalog already proves them without a model call; with the catalog off — the shipped default — the model moves the proven count. Unproven
   leads ranged from 8 to 19 (stdev 4.02) and cost from $0.0009 to $0.0048.
 - **Failed model steps looked healthy.** 10 of the 20 benchmark runs and 2 of the 6 tuning trials failed
   with `AdapterParseError: The LM returned an empty or null response`, yet still reported the catalog's
