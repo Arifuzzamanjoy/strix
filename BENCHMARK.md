@@ -177,7 +177,7 @@ so a reasoning model that returns an empty message can't be parsed (§7):
   "target": "http://juice.test:3001",
   "scope": "scope-bench.json",
   "frameworks": ["dspy"],
-  "models": ["openrouter/openai/gpt-4o-mini"],
+  "models": ["openrouter/deepseek/deepseek-v4.1-flash"],
   "repeats": 1,
   "fresh_target": true
 }
@@ -350,7 +350,7 @@ See [`DSPY_ATTACKER.md`](DSPY_ATTACKER.md) for the full write-up.
 Spend depends entirely on the models. The default DeepSeek/Qwen models cost ~$0.006-0.01
 per Cairn run and ~$0.05-0.15 per Strix run (Strix does more, and runs a small DeepSeek
 approval judge on top). DSPy is the cheapest: a grid cell makes only a couple of small model calls,
-well under a cent on `gpt-4o-mini`. Expensive models (e.g. GLM-5.3) cost much more
+well under a cent on `deepseek-v4.1-flash`. Expensive models (e.g. GLM-5.3) cost much more
 and can hit the per-run budget cap. Keep `budget_usd` conservative and watch `RESULTS.md`.
 
 **Why a cheap cell can report `$0.0000`.** Per-run cost is a delta of OpenRouter's key usage
