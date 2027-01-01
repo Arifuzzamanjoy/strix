@@ -15,7 +15,7 @@
 ```bash
 git clone https://github.com/Arifuzzamanjoy/strix.git
 cd strix
-git checkout harden/reproducible-benchmark   # has this guide and the configs below
+# main has this guide and the configs below — no branch switch needed.
 
 cp example.env .env            # then set LLM_API_KEY to your own key
 make bootstrap BENCH_CONFIG=bench-val-memory.json   # pinned deps, images by digest, agent image, pre-flight

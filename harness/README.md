@@ -17,7 +17,7 @@ in Docker Desktop. Clone into the Linux file system (`~`), not `/mnt/c`.
 ```bash
 git clone https://github.com/Arifuzzamanjoy/strix.git
 cd strix
-git checkout harden/reproducible-benchmark   # the default branch has no DSPy agent yet
+# main is the full deliverable, including the DSPy agent — no branch switch needed.
 bash setup.sh            # asks for the OpenRouter key
 uv run --no-sync python -m harness verify-fence
 ```

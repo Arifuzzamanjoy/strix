@@ -53,8 +53,7 @@ refuses the run rather than scoring whatever else answers there (see §7).
 ```bash
 git clone https://github.com/Arifuzzamanjoy/strix.git
 cd strix
-# The default branch has an earlier harness without the DSPy agent, so check this branch out:
-git checkout harden/reproducible-benchmark
+# main is the full benchmark (Strix + Cairn + the DSPy agent); no branch switch needed.
 uv sync                       # install Python deps
 ```
 
